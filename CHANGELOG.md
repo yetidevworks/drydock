@@ -1,6 +1,6 @@
 # 1.4.3
 
-## 11/25/2026
+## 12/17/2026
 
 1. [](#improved)
     * **A repo sitting directly in a root is grouped under the root's name** ([#22](https://github.com/yetidevworks/drydock/issues/22)). With `~/work` as a root, `~/work/api` is now `work/api` rather than `api` with no group, so a root full of repos works as one group without scanning its parent. Those repos used to show `·` in the GROUP column, and couldn't be reached with `[` `]` in the dashboard or with `--group`. A root that is itself a repo, like `~/.dotfiles`, still has no group. Thanks to @huyz for the suggestion.
