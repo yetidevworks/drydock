@@ -237,8 +237,9 @@ fn reachable(
 }
 
 /// Split a repo path into a group (its first segment below the root) and a
-/// name (everything after). A repo sitting directly in a root has no group,
-/// and neither does a root that is a repo, which is named after its directory.
+/// name (everything after). A repo sitting directly in a root is grouped
+/// under the root's own directory name, so `~/work/foo` is `work/foo`. A root
+/// that is itself a repo has no group, and is named after its directory.
 pub(crate) fn split_slug(root: &Path, repo: &Path) -> (String, String) {
     let rel = match repo.strip_prefix(root) {
         Ok(r) => r,
@@ -255,7 +256,12 @@ pub(crate) fn split_slug(root: &Path, repo: &Path) -> (String, String) {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_else(|| root.display().to_string()),
         ),
-        1 => (String::new(), parts[0].clone()),
+        1 => (
+            root.file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            parts[0].clone(),
+        ),
         _ => (parts[0].clone(), parts[1..].join("/")),
     }
 }
@@ -296,6 +302,12 @@ mod tests {
         );
         assert_eq!(
             split_slug(root, Path::new("/p/loose-repo")),
+            ("p".to_string(), "loose-repo".to_string())
+        );
+        // Issue #22: a root that has no name to give, like `/`, leaves its
+        // loose repos without a group rather than inventing one.
+        assert_eq!(
+            split_slug(Path::new("/"), Path::new("/loose-repo")),
             (String::new(), "loose-repo".to_string())
         );
         assert_eq!(
@@ -379,7 +391,7 @@ mod tests {
             "worktree missing from {slugs:?}"
         );
         assert!(
-            slugs.contains(&"myrepo".to_string()),
+            slugs.contains(&"dev/myrepo".to_string()),
             "bare repo itself missing from {slugs:?}"
         );
     }
@@ -469,9 +481,13 @@ mod tests {
         );
         assert!(admit(&cfg, &upstream.join("vendored")).is_none());
 
-        // A bare root still descends to its worktrees.
+        // A bare root still descends to its worktrees, which are grouped
+        // under its name like any repo sitting directly in a root.
         let slugs = slugs_found(&base.join("dev").join("myrepo"), false);
-        assert_eq!(slugs, vec!["myrepo".to_string(), "trunk".to_string()]);
+        assert_eq!(
+            slugs,
+            vec!["myrepo".to_string(), "myrepo/trunk".to_string()]
+        );
     }
 
     #[test]

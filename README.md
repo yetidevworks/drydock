@@ -96,6 +96,8 @@ one flag is enough to look at a tree drydock has never heard of. Each set of
 roots gets its own cache file, so a `--root` run doesn't cost your main fleet
 its warm start, and repeating the same one is still instant.
 
+A repo's group is the folder directly below its root, so `~/Projects/acme/site` is `site` in the `acme` group. A repo sitting directly in a root is grouped under the root's own name instead, so with `~/work` as a root, `~/work/api` is `api` in the `work` group, and a root full of repos works as one group without scanning its parent. A root that is itself a repo, like `~/.dotfiles`, is listed under its own name with no group.
+
 Roots expand `~` and `$VAR`, in the config file as well as on the command line,
 which is what makes [ghq](https://github.com/x-motemen/ghq) checkouts work:
 
@@ -480,6 +482,7 @@ nothing keeps the platform default.
 
 ```toml
 roots = ["~/Projects"]       # each immediate subdirectory becomes a "group"
+                             # repos directly in a root group under its name
                              # `~` and `$VAR` expand; `--root` overrides them
                              # a root can also be one repo, e.g. `~/.dotfiles`
 max_depth = 4

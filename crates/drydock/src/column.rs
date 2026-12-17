@@ -164,7 +164,7 @@ impl Column {
     /// One line for the picker, saying what the column is actually for.
     pub fn describe(&self) -> &'static str {
         match self {
-            Column::Group => "first path segment below the scan root",
+            Column::Group => "first folder below the scan root, or the root's own name",
             Column::Repo => "repo name, or full path with --paths; a worktree leads with its repo",
             Column::Branch => "current branch, or the detached HEAD",
             Column::State => "dirty, unpushed, conflict, bare, clean",

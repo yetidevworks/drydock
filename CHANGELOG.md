@@ -3,6 +3,7 @@
 ## 11/25/2026
 
 1. [](#improved)
+    * **A repo sitting directly in a root is grouped under the root's name** ([#22](https://github.com/yetidevworks/drydock/issues/22)). With `~/work` as a root, `~/work/api` is now `work/api` rather than `api` with no group, so a root full of repos works as one group without scanning its parent. Those repos used to show `·` in the GROUP column, and couldn't be reached with `[` `]` in the dashboard or with `--group`. A root that is itself a repo, like `~/.dotfiles`, still has no group. Thanks to @huyz for the suggestion.
     * **Copying works on Linux and over SSH** ([#20](https://github.com/yetidevworks/drydock/pull/20)). The copy key only ever ran `pbcopy`, so it failed everywhere but a local Mac. On Linux it now tries `wl-copy`, `xclip`, then `xsel`, and over SSH, or when no local tool works, it sends the text to your terminal with OSC 52, so a path or commit hash copied on a remote box lands in your local clipboard. Under tmux that needs `set -g set-clipboard on`. Thanks to @iasi777 for the change.
 2. [](#bugfix)
     * **History shows file names with quotes, backslashes, tabs or spaces correctly** ([#19](https://github.com/yetidevworks/drydock/pull/19)). Git quotes and escapes those names in a diff's headers, and drydock showed them as written, so `name"quote.txt` appeared as `"b/name\"quote.txt"`, a name with a space carried a stray tab, and a binary file in a folder like `dir b/` lost the folder. Renamed and copied files get the same treatment. Thanks to @iasi777 for the fix.

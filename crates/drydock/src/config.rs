@@ -36,7 +36,8 @@ pub const DEFAULT_PRUNE: &[&str] = &[
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
-    /// Directories to scan. Each immediate subdirectory becomes a "group".
+    /// Directories to scan. Each immediate subdirectory becomes a "group", and
+    /// repos sitting directly in a root are grouped under the root's name.
     pub roots: Vec<String>,
     /// How deep below a root to look for repos.
     pub max_depth: usize,

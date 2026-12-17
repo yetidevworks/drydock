@@ -434,7 +434,8 @@ pub const WORKTREE_MARK: &str = "↳";
 pub struct RepoStatus {
     pub root: PathBuf,
     /// First path segment below the scan root, e.g. `grav` or `yetidevworks`.
-    /// Empty when the repo sits directly in a root.
+    /// The root's own directory name when the repo sits directly in a root,
+    /// and empty when the root is itself the repo.
     pub group: String,
     pub name: String,
 
@@ -554,7 +555,7 @@ impl RepoStatus {
         }
     }
 
-    /// `group/name`, or just `name` for repos sitting directly in a root.
+    /// `group/name`, or just `name` for a root that is itself a repo.
     pub fn slug(&self) -> String {
         if self.group.is_empty() {
             self.name.clone()
