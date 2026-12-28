@@ -151,12 +151,10 @@ pub struct JjAttention {
 }
 
 impl JjAttention {
-    #[allow(dead_code)]
     pub fn has_conflicts(&self) -> bool {
         self.conflicted_commits > 0 || self.conflicted_bookmarks > 0
     }
 
-    #[allow(dead_code)]
     pub fn has_any(&self) -> bool {
         self.has_conflicts() || self.divergent_changes > 0 || self.stale_working_copy
     }
@@ -224,12 +222,18 @@ pub struct RefsInfo {
 impl RefsInfo {
     /// Total commits sitting on local branches that their upstreams don't have.
     pub fn unpushed(&self) -> u32 {
+        if let Some(jj) = &self.jj {
+            return jj.unpushed;
+        }
         self.branches.iter().map(|b| b.ahead).sum()
     }
 
     /// Total commits upstreams have that we don't. Only as fresh as the last
     /// fetch.
     pub fn unpulled(&self) -> u32 {
+        if let Some(jj) = &self.jj {
+            return jj.behind.unwrap_or(0);
+        }
         self.branches.iter().map(|b| b.behind).sum()
     }
 
@@ -403,6 +407,10 @@ pub struct Flags {
     pub dirty: bool,
     pub unpushed: bool,
     pub conflicted: bool,
+    #[serde(default)]
+    pub divergent: bool,
+    #[serde(default)]
+    pub stale: bool,
     pub in_progress: bool,
     pub detached: bool,
     pub no_remote: bool,
@@ -415,7 +423,13 @@ impl Flags {
     /// Nothing outstanding in the working tree or against the upstream. Says
     /// nothing about releases; that is [`ReleaseState`].
     pub fn clean(&self) -> bool {
-        !self.dirty && !self.unpushed && !self.conflicted && !self.in_progress && !self.error
+        !self.dirty
+            && !self.unpushed
+            && !self.conflicted
+            && !self.divergent
+            && !self.stale
+            && !self.in_progress
+            && !self.error
     }
 }
 
@@ -696,10 +710,14 @@ impl RepoStatus {
     pub fn flags(&self) -> Flags {
         let work = self.work.as_ref();
         let refs = self.refs.as_ref();
+        let jj_attn = refs.and_then(|r| r.jj.as_ref()).map(|j| &j.attention);
         Flags {
             dirty: work.map(|w| w.is_dirty()).unwrap_or(false),
             unpushed: refs.map(|r| r.unpushed() > 0).unwrap_or(false),
-            conflicted: work.map(|w| w.conflicts > 0).unwrap_or(false),
+            conflicted: work.map(|w| w.conflicts > 0).unwrap_or(false)
+                || jj_attn.is_some_and(|a| a.has_conflicts()),
+            divergent: jj_attn.is_some_and(|a| a.divergent_changes > 0),
+            stale: jj_attn.is_some_and(|a| a.stale_working_copy),
             in_progress: refs.map(|r| r.operation.is_some()).unwrap_or(false),
             detached: refs
                 .map(|r| matches!(r.head, Head::Detached { .. }))
@@ -772,6 +790,9 @@ impl RepoStatus {
     /// shows, because it sits next to BRANCH and has to mean the same branch
     /// BRANCH names. Zero on a detached HEAD: there is no branch to be ahead.
     pub fn branch_unpushed(&self) -> u32 {
+        if let Some(jj) = self.refs.as_ref().and_then(|r| r.jj.as_ref()) {
+            return jj.unpushed;
+        }
         self.refs
             .as_ref()
             .and_then(|r| r.current_branch())
@@ -783,11 +804,33 @@ impl RepoStatus {
     /// per-branch half of [`Self::behind_total`], for the same reason as
     /// [`Self::branch_unpushed`].
     pub fn branch_behind(&self) -> u32 {
+        if let Some(jj) = self.refs.as_ref().and_then(|r| r.jj.as_ref()) {
+            return jj.behind.unwrap_or(0);
+        }
         self.refs
             .as_ref()
             .and_then(|r| r.current_branch())
             .map(|b| b.behind)
             .unwrap_or(0)
+    }
+
+    /// True when the BEHIND column should render `?`: for git repos when
+    /// nothing has ever fetched, and for jj repos when `behind_revset` could
+    /// not identify a target (empty or `root()`).
+    pub fn behind_unknown(&self) -> bool {
+        if let Some(jj) = self.refs.as_ref().and_then(|r| r.jj.as_ref()) {
+            return jj.behind.is_none();
+        }
+        self.behind_total() == 0 && self.never_fetched()
+    }
+
+    /// Whether a jj repo is colocated with a git repository.
+    pub fn is_colocated_jj(&self) -> bool {
+        self.refs
+            .as_ref()
+            .and_then(|r| r.jj.as_ref())
+            .map(|j| j.is_colocated)
+            .unwrap_or_else(|| self.root.join(".git").exists())
     }
 
     /// True when a branch you don't have checked out is ahead of its upstream.
@@ -818,6 +861,9 @@ impl RepoStatus {
     /// with no remote at all is not in this state -- there is nothing to be
     /// behind.
     pub fn never_fetched(&self) -> bool {
+        if self.vcs.is_jj() {
+            return false;
+        }
         match self.refs.as_ref() {
             Some(refs) => refs.remote_url.is_some() && refs.fetched_at.is_none(),
             None => false,
@@ -894,6 +940,10 @@ impl RepoStatus {
             "error"
         } else if f.conflicted {
             "conflict"
+        } else if f.divergent {
+            "divergent"
+        } else if f.stale {
+            "stale wc"
         } else if f.in_progress {
             self.refs
                 .as_ref()

@@ -158,6 +158,30 @@ async fn fill_work(
     }
 
     if status.vcs.is_jj() {
+        let key = jj::work_key(&status.root);
+        if !force {
+            if let Some(prev) = cached {
+                if prev.work.is_some()
+                    && prev.work_key.as_ref() == Some(&key)
+                    && !work_expired(prev, cfg, git::now_unix())
+                {
+                    status.work = prev.work.clone();
+                    status.work_key = Some(key);
+                    status.work_probed_at = prev.work_probed_at;
+                    // Preserve stale_working_copy across cached sweeps because
+                    // tier-1 runs with `--ignore-working-copy`.
+                    let prev_stale = prev
+                        .refs
+                        .as_ref()
+                        .and_then(|r| r.jj.as_ref())
+                        .is_some_and(|j| j.attention.stale_working_copy);
+                    if let Some(jj_info) = status.refs.as_mut().and_then(|r| r.jj.as_mut()) {
+                        jj_info.attention.stale_working_copy = prev_stale;
+                    }
+                    return WorkOutcome::Cached;
+                }
+            }
+        }
         if tier == Tier::Refs {
             if let Some(prev) = cached {
                 status.work = prev.work.clone();
@@ -170,6 +194,7 @@ async fn fill_work(
         return match jj::probe_work(&status.root, &cfg.status, cfg.jj.snapshot).await {
             Ok((work, stale)) => {
                 status.work = Some(work);
+                status.work_key = Some(key);
                 if let Some(jj_info) = status.refs.as_mut().and_then(|r| r.jj.as_mut()) {
                     jj_info.attention.stale_working_copy = stale;
                 }
@@ -408,9 +433,11 @@ pub struct FetchReport {
 /// wants a password, or times out leaves that repo's counts exactly as stale
 /// as they already were, which is strictly better than abandoning the sweep.
 pub async fn fetch_all(cfg: Arc<Config>, roots: Vec<PathBuf>) -> FetchReport {
+    let jj_enabled = cfg.jj.enabled;
     let with_remotes: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
         roots
             .into_iter()
+            .filter(|root| !(jj_enabled && root.join(".jj").exists()))
             .filter(|root| git::quick_remote_url(root).is_some())
             .collect()
     })

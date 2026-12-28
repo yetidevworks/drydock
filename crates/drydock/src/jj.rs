@@ -14,7 +14,8 @@ use tokio::sync::OnceCell;
 use crate::config::{Config, JjSnapshotMode, StatusConfig};
 use crate::git;
 use crate::model::{
-    ChangeKind, ChangedFile, CommitInfo, Head, JjAttention, JjInfo, RefsInfo, TagInfo, WorkInfo,
+    ChangeKind, ChangedFile, CommitInfo, Head, JjAttention, JjInfo, JjWorkKey, RefsInfo, TagInfo,
+    WorkInfo, WorkKey,
 };
 
 /// Cap on how long any single `jj` invocation may take.
@@ -200,6 +201,76 @@ pub(crate) fn resolve_git_dir(jj_repo_dir: &Path) -> Option<PathBuf> {
     };
     let resolved = resolved.canonicalize().unwrap_or(resolved);
     resolved.is_dir().then_some(resolved)
+}
+
+/// Build the cache validity fingerprint for a jj workspace.
+///
+/// Captures sorted op head filenames, working-copy checkout and tree_state
+/// metadata, colocated `.git/HEAD` and `.git/index` metadata (when present),
+/// and external git exclude-file mtimes.
+pub fn work_key(root: &Path) -> WorkKey {
+    let repo_dir = resolve_repo_dir(root).ok();
+    let op_heads = repo_dir.as_deref().map(read_op_heads).unwrap_or_default();
+
+    let wc_dir = root.join(".jj").join("working_copy");
+    let checkout = wc_dir.join("checkout");
+    let tree_state = wc_dir.join("tree_state");
+
+    let dot_git = root.join(".git");
+    let (git_head_mtime, git_index_mtime, git_index_size) = if dot_git.exists() {
+        let head = dot_git.join("HEAD");
+        let index = dot_git.join("index");
+        (
+            git::mtime_secs(&head),
+            git::mtime_secs(&index),
+            git::file_size(&index),
+        )
+    } else {
+        (None, None, None)
+    };
+
+    let info_exclude_mtime = repo_dir
+        .as_deref()
+        .and_then(resolve_git_dir)
+        .and_then(|git_dir| git::mtime_secs(&git_dir.join("info/exclude")));
+
+    WorkKey {
+        head_sha: None,
+        index_mtime: None,
+        index_size: None,
+        info_exclude_mtime,
+        global_excludes_mtime: git::global_excludes_file().and_then(git::mtime_secs),
+        jj: Some(JjWorkKey {
+            op_heads,
+            checkout_mtime: git::mtime_secs(&checkout),
+            checkout_size: git::file_size(&checkout),
+            tree_state_mtime: git::mtime_secs(&tree_state),
+            tree_state_size: git::file_size(&tree_state),
+            git_head_mtime,
+            git_index_mtime,
+            git_index_size,
+        }),
+    }
+}
+
+fn read_op_heads(jj_repo_dir: &Path) -> Vec<String> {
+    let heads_dir = jj_repo_dir.join("op_heads").join("heads");
+    let Ok(entries) = std::fs::read_dir(heads_dir) else {
+        return Vec::new();
+    };
+    let mut heads: Vec<String> = entries
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().to_string();
+            if name.starts_with('.') || name.ends_with(".lock") {
+                None
+            } else {
+                Some(name)
+            }
+        })
+        .collect();
+    heads.sort();
+    heads
 }
 
 fn escape_jj_string(s: &str) -> String {
@@ -1000,5 +1071,465 @@ mod tests {
             resolve_git_dir(&nc_repo).unwrap(),
             nc_repo.join("store/git").canonicalize().unwrap()
         );
+    }
+
+    fn jj_cfg(root: &Path, snapshot: JjSnapshotMode) -> Config {
+        let mut cfg = Config {
+            roots: vec![root.to_string_lossy().to_string()],
+            ..Config::default()
+        };
+        cfg.jj.enabled = true;
+        cfg.jj.snapshot = snapshot;
+        cfg
+    }
+
+    fn run_jj_test(cwd: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("jj")
+            .current_dir(cwd)
+            .args(["--no-pager", "--color=never"])
+            .args([
+                "--config",
+                "user.name=t",
+                "--config",
+                "user.email=t@e",
+                "--config",
+                "signing.behavior=drop",
+            ])
+            .args(args)
+            .env("JJ_CONFIG", "/dev/null")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "jj {args:?} failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).to_string()
+    }
+
+    fn run_git_test(cwd: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@e")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@e")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn flag_off_ignores_non_colocated_and_keeps_colocated_as_git() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = dir.path().join("g").join("co");
+        let nc = dir.path().join("g").join("nc");
+        std::fs::create_dir_all(&co).unwrap();
+        std::fs::create_dir_all(&nc).unwrap();
+        run_jj_test(&co, &["git", "init", "--colocate"]);
+        std::fs::write(co.join("a.txt"), "hi\n").unwrap();
+        run_jj_test(&co, &["describe", "-m", "init"]);
+        run_jj_test(&nc, &["git", "init", "--no-colocate"]);
+
+        // Default config has jj.enabled = false.
+        let cfg = Config {
+            roots: vec![dir.path().to_string_lossy().to_string()],
+            ..Config::default()
+        };
+        assert!(!cfg.jj.enabled);
+        let (found, _) = crate::discover::discover(&cfg).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "co");
+        assert_eq!(found[0].vcs, crate::model::VcsKind::Git);
+
+        let status =
+            crate::probe::probe_one(&found[0], &cfg, None, crate::probe::Tier::Full, true).await;
+        assert_eq!(status.vcs, crate::model::VcsKind::Git);
+        let json = crate::report::detail_json(&status, 1_000).unwrap();
+        assert!(!json.contains("\"vcs\""), "{json}");
+        assert!(!json.contains("\"jj\""), "{json}");
+
+        // With jj.enabled = true, both are discovered as VcsKind::Jj.
+        let enabled_cfg = jj_cfg(dir.path(), JjSnapshotMode::Unrecorded);
+        let (found_on, _) = crate::discover::discover(&enabled_cfg).unwrap();
+        assert_eq!(found_on.len(), 2);
+        assert!(found_on.iter().all(|d| d.vcs == crate::model::VcsKind::Jj));
+    }
+
+    #[tokio::test]
+    async fn probes_clean_dirty_rename_pushed_at_unpushed_and_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let remote = dir.path().join("remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        run_git_test(&remote, &["init", "--bare", "-b", "main"]);
+
+        // Colocated repo with remote.
+        let co = dir.path().join("g").join("co");
+        std::fs::create_dir_all(&co).unwrap();
+        run_jj_test(&co, &["git", "init", "--colocate"]);
+        run_git_test(&co, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        std::fs::write(co.join("a.txt"), "v1\n").unwrap();
+        std::fs::create_dir_all(co.join("sub")).unwrap();
+        std::fs::write(co.join("sub/b.txt"), "line1\nline2\nline3\n").unwrap();
+        run_jj_test(&co, &["describe", "-m", "init"]);
+        run_jj_test(&co, &["bookmark", "create", "main", "-r", "@"]);
+        run_jj_test(&co, &["git", "push", "--bookmark", "main"]);
+
+        let cfg = jj_cfg(dir.path(), JjSnapshotMode::Unrecorded);
+        let (found, _) = crate::discover::discover(&cfg).unwrap();
+        let co_disc = found.iter().find(|d| d.name == "co").unwrap();
+
+        // Clean repo with pushed main -> clean, unpushed 0, behind Some(0).
+        let clean =
+            crate::probe::probe_one(co_disc, &cfg, None, crate::probe::Tier::Full, true).await;
+        assert!(clean.error.is_none(), "{:?}", clean.error);
+        assert_eq!(clean.state_label(), "clean");
+        assert_eq!(clean.unpushed_total(), 0);
+        assert_eq!(
+            clean.refs.as_ref().unwrap().jj.as_ref().unwrap().behind,
+            Some(0)
+        );
+        assert!(
+            clean
+                .refs
+                .as_ref()
+                .unwrap()
+                .jj
+                .as_ref()
+                .unwrap()
+                .is_colocated
+        );
+        assert_eq!(
+            clean.refs.as_ref().unwrap().remote_url.as_deref(),
+            remote.to_str()
+        );
+        assert_eq!(crate::column::Column::Behind.cell(&clean, 0, false), "·");
+
+        // Pushed @ on a mutable feature bookmark with file changes reads clean!
+        run_jj_test(&co, &["new", "main", "-m", "feat"]);
+        std::fs::write(co.join("feat.txt"), "pushed\n").unwrap();
+        run_jj_test(&co, &["bookmark", "create", "feat", "-r", "@"]);
+        run_jj_test(&co, &["git", "push", "--bookmark", "feat"]);
+        // Move @ back onto the pushed mutable commit so @ itself has file changes
+        // while being contained in `::(remote_bookmarks() | remote_tags())`.
+        run_jj_test(&co, &["edit", "feat"]);
+        let pushed_wc =
+            crate::probe::probe_one(co_disc, &cfg, None, crate::probe::Tier::Full, true).await;
+        assert_eq!(pushed_wc.state_label(), "clean");
+        assert_eq!(pushed_wc.dirty_total(), 0);
+
+        // Editing @ makes it dirty, and renames resolve destination path for mtime.
+        std::fs::write(co.join("feat.txt"), "edited\n").unwrap();
+        std::fs::write(co.join("new.txt"), "new\n").unwrap();
+        std::fs::rename(co.join("sub/b.txt"), co.join("sub/b2.txt")).unwrap();
+        let dirty =
+            crate::probe::probe_one(co_disc, &cfg, None, crate::probe::Tier::Full, true).await;
+        assert_eq!(dirty.state_label(), "dirty");
+        let work = dirty.work.as_ref().unwrap();
+        assert!(work.is_dirty());
+        assert!(work.newest_mtime.is_some());
+        assert!(work.files.iter().any(|f| f.path == "sub/b2.txt"));
+
+        // Non-colocated repo with no remote -> behind is None (`?`).
+        let nc = dir.path().join("g").join("nc");
+        std::fs::create_dir_all(&nc).unwrap();
+        run_jj_test(&nc, &["git", "init", "--no-colocate"]);
+        let (found2, _) = crate::discover::discover(&cfg).unwrap();
+        let nc_disc = found2.iter().find(|d| d.name == "nc").unwrap();
+        let nc_status =
+            crate::probe::probe_one(nc_disc, &cfg, None, crate::probe::Tier::Full, true).await;
+        assert_eq!(
+            nc_status.refs.as_ref().unwrap().jj.as_ref().unwrap().behind,
+            None
+        );
+        assert_eq!(
+            crate::column::Column::Behind.cell(&nc_status, 0, false),
+            "?"
+        );
+        assert!(
+            !nc_status
+                .refs
+                .as_ref()
+                .unwrap()
+                .jj
+                .as_ref()
+                .unwrap()
+                .is_colocated
+        );
+
+        // Second clone pushes a new commit onto remote main -> co is behind by 1.
+        let other = dir.path().join("other");
+        run_jj_test(
+            dir.path(),
+            &[
+                "git",
+                "clone",
+                remote.to_str().unwrap(),
+                other.to_str().unwrap(),
+            ],
+        );
+        run_jj_test(&other, &["new", "main@origin", "-m", "upstream commit"]);
+        std::fs::write(other.join("up.txt"), "up\n").unwrap();
+        run_jj_test(&other, &["bookmark", "set", "main", "-r", "@"]);
+        run_jj_test(&other, &["git", "push", "--bookmark", "main"]);
+        run_jj_test(&co, &["git", "fetch", "--all-remotes"]);
+
+        let behind =
+            crate::probe::probe_one(co_disc, &cfg, None, crate::probe::Tier::Full, true).await;
+        assert_eq!(
+            behind.refs.as_ref().unwrap().jj.as_ref().unwrap().behind,
+            Some(1)
+        );
+        assert_eq!(crate::column::Column::Behind.cell(&behind, 0, false), "1");
+
+        // Unpushed commit on top of feat (excluding @).
+        run_jj_test(&co, &["new", "-m", "local work"]);
+        std::fs::write(co.join("local.txt"), "x\n").unwrap();
+        run_jj_test(&co, &["new"]);
+        let unpushed =
+            crate::probe::probe_one(co_disc, &cfg, None, crate::probe::Tier::Full, true).await;
+        assert!(unpushed.unpushed_total() >= 1);
+        assert!(!unpushed.other_branches_unpushed());
+        assert_eq!(
+            crate::column::Column::Ahead.cell(&unpushed, 0, false),
+            unpushed.unpushed_total().to_string()
+        );
+
+        // Stage-1 fetch_all skips colocated jj repos.
+        let report = crate::probe::fetch_all(std::sync::Arc::new(cfg), vec![co.clone()]).await;
+        assert_eq!(report.attempted, 0);
+    }
+
+    #[tokio::test]
+    async fn attention_states_stay_separate_from_work_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = jj_cfg(dir.path(), JjSnapshotMode::Unrecorded);
+
+        // 1. Conflicted commit (working copy clean).
+        let conflict_repo = dir.path().join("g").join("conflict");
+        std::fs::create_dir_all(&conflict_repo).unwrap();
+        run_jj_test(&conflict_repo, &["git", "init", "--no-colocate"]);
+        std::fs::write(conflict_repo.join("f.txt"), "base\n").unwrap();
+        run_jj_test(&conflict_repo, &["describe", "-m", "base"]);
+        run_jj_test(&conflict_repo, &["new", "-m", "left"]);
+        std::fs::write(conflict_repo.join("f.txt"), "left\n").unwrap();
+        run_jj_test(&conflict_repo, &["new", "@-", "-m", "right"]);
+        std::fs::write(conflict_repo.join("f.txt"), "right\n").unwrap();
+        run_jj_test(
+            &conflict_repo,
+            &["rebase", "-s", "@", "-d", "description(substring:\"left\")"],
+        );
+        run_jj_test(&conflict_repo, &["new"]);
+
+        // 2. Divergent change via documented `--at-op`.
+        let div_repo = dir.path().join("g").join("div");
+        std::fs::create_dir_all(&div_repo).unwrap();
+        run_jj_test(&div_repo, &["git", "init", "--no-colocate"]);
+        std::fs::write(div_repo.join("a.txt"), "1\n").unwrap();
+        run_jj_test(&div_repo, &["describe", "-m", "base"]);
+        let op = run_jj_test(
+            &div_repo,
+            &["op", "log", "--no-graph", "-n", "1", "-T", "id"],
+        )
+        .trim()
+        .to_string();
+        run_jj_test(&div_repo, &["describe", "-m", "branch A"]);
+        run_jj_test(&div_repo, &["--at-op", &op, "describe", "-m", "branch B"]);
+        // Move @ to an empty child so work_info is clean.
+        run_jj_test(&div_repo, &["new", "root()"]);
+
+        // 3. Stale working copy via plain git commit in a colocated repo.
+        let stale_repo = dir.path().join("g").join("stale");
+        std::fs::create_dir_all(&stale_repo).unwrap();
+        run_jj_test(&stale_repo, &["git", "init", "--colocate"]);
+        std::fs::write(stale_repo.join("a.txt"), "1\n").unwrap();
+        run_jj_test(&stale_repo, &["describe", "-m", "init"]);
+        std::fs::write(stale_repo.join("b.txt"), "2\n").unwrap();
+        run_git_test(&stale_repo, &["add", "b.txt"]);
+        run_git_test(&stale_repo, &["commit", "-m", "git commit"]);
+
+        // 4. Conflicted bookmark via concurrent remote push + local move.
+        let remote = dir.path().join("bm_remote.git");
+        std::fs::create_dir_all(&remote).unwrap();
+        run_git_test(&remote, &["init", "--bare", "-b", "main"]);
+        let bm_repo = dir.path().join("g").join("bm");
+        std::fs::create_dir_all(&bm_repo).unwrap();
+        run_jj_test(&bm_repo, &["git", "init", "--colocate"]);
+        run_git_test(
+            &bm_repo,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        std::fs::write(bm_repo.join("a.txt"), "1\n").unwrap();
+        run_jj_test(&bm_repo, &["describe", "-m", "init"]);
+        run_jj_test(&bm_repo, &["bookmark", "create", "main", "-r", "@"]);
+        run_jj_test(&bm_repo, &["git", "push", "--bookmark", "main"]);
+        let bm_other = dir.path().join("bm_other");
+        run_jj_test(
+            dir.path(),
+            &[
+                "git",
+                "clone",
+                remote.to_str().unwrap(),
+                bm_other.to_str().unwrap(),
+            ],
+        );
+        run_jj_test(&bm_other, &["new", "main@origin", "-m", "remote"]);
+        std::fs::write(bm_other.join("r.txt"), "r\n").unwrap();
+        run_jj_test(&bm_other, &["bookmark", "set", "main", "-r", "@"]);
+        run_jj_test(&bm_other, &["git", "push", "--bookmark", "main"]);
+        run_jj_test(&bm_repo, &["new", "-m", "local"]);
+        std::fs::write(bm_repo.join("l.txt"), "l\n").unwrap();
+        run_jj_test(&bm_repo, &["bookmark", "set", "main", "-r", "@"]);
+        run_jj_test(&bm_repo, &["git", "fetch", "--all-remotes"]);
+
+        let (found, _) = crate::discover::discover(&cfg).unwrap();
+        let find = |n: &str| found.iter().find(|d| d.name == n).unwrap();
+
+        let c_status =
+            crate::probe::probe_one(find("conflict"), &cfg, None, crate::probe::Tier::Full, true)
+                .await;
+        assert!(
+            c_status
+                .refs
+                .as_ref()
+                .unwrap()
+                .jj
+                .as_ref()
+                .unwrap()
+                .attention
+                .conflicted_commits
+                > 0
+        );
+        assert_eq!(c_status.state_label(), "conflict");
+        assert_eq!(c_status.work.as_ref().unwrap().conflicts, 0);
+        assert!(!c_status.flags().clean());
+        assert!(crate::filter::Filter::Conflicted.matches(&c_status));
+
+        let d_status =
+            crate::probe::probe_one(find("div"), &cfg, None, crate::probe::Tier::Full, true).await;
+        assert_eq!(
+            d_status
+                .refs
+                .as_ref()
+                .unwrap()
+                .jj
+                .as_ref()
+                .unwrap()
+                .attention
+                .divergent_changes,
+            1
+        );
+        assert_eq!(d_status.state_label(), "divergent");
+        assert_eq!(d_status.work.as_ref().unwrap().total(), 0);
+        assert!(!d_status.flags().clean());
+        assert!(crate::filter::Filter::Conflicted.matches(&d_status));
+
+        let s_status =
+            crate::probe::probe_one(find("stale"), &cfg, None, crate::probe::Tier::Full, true)
+                .await;
+        assert!(
+            s_status
+                .refs
+                .as_ref()
+                .unwrap()
+                .jj
+                .as_ref()
+                .unwrap()
+                .attention
+                .stale_working_copy
+        );
+        assert_eq!(s_status.state_label(), "stale wc");
+        assert!(!s_status.flags().clean());
+        assert!(crate::filter::Filter::Conflicted.matches(&s_status));
+        assert!(crate::report::detail(&s_status, 1_000).contains("jj workspace update-stale"));
+
+        let bm_status =
+            crate::probe::probe_one(find("bm"), &cfg, None, crate::probe::Tier::Full, true).await;
+        assert!(
+            bm_status
+                .refs
+                .as_ref()
+                .unwrap()
+                .jj
+                .as_ref()
+                .unwrap()
+                .attention
+                .conflicted_bookmarks
+                > 0
+        );
+        assert_eq!(bm_status.state_label(), "conflict");
+        assert_eq!(bm_status.work.as_ref().unwrap().conflicts, 0);
+        assert!(crate::filter::Filter::Conflicted.matches(&bm_status));
+    }
+
+    #[tokio::test]
+    async fn snapshot_modes_cache_key_and_no_git_fallback_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("g").join("r");
+        std::fs::create_dir_all(&repo).unwrap();
+        run_jj_test(&repo, &["git", "init", "--colocate"]);
+        std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+
+        let heads_before = read_op_heads(&resolve_repo_dir(&repo).unwrap());
+
+        // Off mode does not snapshot unsaved edits.
+        let off_cfg = jj_cfg(dir.path(), JjSnapshotMode::Off);
+        let (off_work, off_stale) = probe_work(&repo, &off_cfg.status, JjSnapshotMode::Off)
+            .await
+            .unwrap();
+        assert!(!off_stale);
+        assert_eq!(off_work.total(), 0);
+        assert_eq!(
+            read_op_heads(&resolve_repo_dir(&repo).unwrap()),
+            heads_before
+        );
+
+        // Unrecorded mode sees edits without changing op_heads.
+        let (unrec_work, unrec_stale) =
+            probe_work(&repo, &off_cfg.status, JjSnapshotMode::Unrecorded)
+                .await
+                .unwrap();
+        assert!(!unrec_stale);
+        assert_eq!(unrec_work.total(), 1);
+        assert_eq!(
+            read_op_heads(&resolve_repo_dir(&repo).unwrap()),
+            heads_before
+        );
+
+        // Record mode snapshots and advances op_heads, changing work_key.
+        let key_before = work_key(&repo);
+        let (rec_work, rec_stale) = probe_work(&repo, &off_cfg.status, JjSnapshotMode::Record)
+            .await
+            .unwrap();
+        assert!(!rec_stale);
+        assert_eq!(rec_work.total(), 1);
+        assert_ne!(
+            read_op_heads(&resolve_repo_dir(&repo).unwrap()),
+            heads_before
+        );
+        assert_ne!(work_key(&repo), key_before);
+
+        // Corrupt `.jj/repo` in a colocated repo -> error row, never falls back to git.
+        let broken = dir.path().join("g").join("broken");
+        std::fs::create_dir_all(&broken).unwrap();
+        run_jj_test(&broken, &["git", "init", "--colocate"]);
+        std::fs::remove_dir_all(broken.join(".jj/repo")).unwrap();
+        let on_cfg = jj_cfg(dir.path(), JjSnapshotMode::Unrecorded);
+        let (found, _) = crate::discover::discover(&on_cfg).unwrap();
+        let broken_disc = found.iter().find(|d| d.name == "broken").unwrap();
+        assert_eq!(broken_disc.vcs, crate::model::VcsKind::Jj);
+        let broken_status =
+            crate::probe::probe_one(broken_disc, &on_cfg, None, crate::probe::Tier::Full, true)
+                .await;
+        assert_eq!(broken_status.state_label(), "error");
+        assert!(broken_status.error.is_some());
     }
 }

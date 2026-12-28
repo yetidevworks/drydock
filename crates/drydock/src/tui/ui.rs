@@ -641,15 +641,16 @@ fn header_line(layout: &TableLayout, active: Option<usize>) -> Line<'static> {
 
 fn repo_line(repo: &RepoStatus, layout: &TableLayout, now: i64, selected: bool) -> Line<'static> {
     let flags = repo.flags();
-    let state_colour = if flags.error || flags.conflicted || flags.in_progress {
-        TROUBLE
-    } else if flags.dirty {
-        DIRTY
-    } else if flags.unpushed {
-        UNPUSHED
-    } else {
-        CLEAN
-    };
+    let state_colour =
+        if flags.error || flags.conflicted || flags.divergent || flags.stale || flags.in_progress {
+            TROUBLE
+        } else if flags.dirty {
+            DIRTY
+        } else if flags.unpushed {
+            UNPUSHED
+        } else {
+            CLEAN
+        };
 
     let base = if flags.clean() {
         Style::default().fg(DIM)
@@ -657,17 +658,18 @@ fn repo_line(repo: &RepoStatus, layout: &TableLayout, now: i64, selected: bool) 
         Style::default()
     };
 
-    let marker = if flags.error || flags.conflicted || flags.in_progress {
-        "⚠"
-    } else if flags.dirty {
-        "●"
-    } else if flags.unpushed {
-        "↑"
-    } else if repo.work.is_none() {
-        "·"
-    } else {
-        "✓"
-    };
+    let marker =
+        if flags.error || flags.conflicted || flags.divergent || flags.stale || flags.in_progress {
+            "⚠"
+        } else if flags.dirty {
+            "●"
+        } else if flags.unpushed {
+            "↑"
+        } else if repo.work.is_none() {
+            "·"
+        } else {
+            "✓"
+        };
 
     let mut spans: Vec<Span<'static>> = layout
         .columns
@@ -763,14 +765,15 @@ fn repo_line(repo: &RepoStatus, layout: &TableLayout, now: i64, selected: bool) 
                 Column::Behind => {
                     let behind = repo.branch_behind();
                     // `?`, not `·`: zero here means nothing was ever compared
-                    // against a remote, which is not the same as in sync.
+                    // against a remote (git) or the behind target is not
+                    // identifiable (jj).
                     if behind > 0 {
                         let text = fmt::marked(fmt::count(behind), repo.other_branches_behind());
                         Span::styled(
                             rcell(&text, w),
                             base.fg(BEHIND).add_modifier(Modifier::BOLD),
                         )
-                    } else if repo.never_fetched() && repo.behind_total() == 0 {
+                    } else if repo.behind_unknown() {
                         Span::styled(rcell("?", w), base.fg(DIM))
                     } else {
                         let text = fmt::marked("·".to_string(), repo.other_branches_behind());
@@ -1470,6 +1473,16 @@ fn render_detail(f: &mut Frame, app: &App, area: Rect) -> u16 {
     ]));
 
     if let Some(refs) = &repo.refs {
+        if let Some(jj) = &refs.jj {
+            lines.push(Line::from(vec![
+                label("vcs"),
+                Span::raw(if jj.is_colocated {
+                    "jj (colocated)"
+                } else {
+                    "jj (non-colocated)"
+                }),
+            ]));
+        }
         lines.push(Line::from(vec![
             label("head"),
             Span::styled(refs.head.label(), Style::default().fg(Color::Blue)),
@@ -1483,17 +1496,77 @@ fn render_detail(f: &mut Frame, app: &App, area: Rect) -> u16 {
             ),
         ]));
         if refs.remote_url.is_some() {
-            let (text, colour) = match refs.fetched_at {
-                Some(at) => (format!("{} ago", fmt::age(at, app.now)), DIM),
-                None => (
-                    "never — this repo's behind count has never been checked".to_string(),
-                    BEHIND,
-                ),
-            };
-            lines.push(Line::from(vec![
-                label("fetched"),
-                Span::styled(text, Style::default().fg(colour)),
-            ]));
+            match refs.fetched_at {
+                Some(at) => lines.push(Line::from(vec![
+                    label("fetched"),
+                    Span::styled(
+                        format!("{} ago", fmt::age(at, app.now)),
+                        Style::default().fg(DIM),
+                    ),
+                ])),
+                None if refs.jj.is_none() => lines.push(Line::from(vec![
+                    label("fetched"),
+                    Span::styled(
+                        "never — this repo's behind count has never been checked".to_string(),
+                        Style::default().fg(BEHIND),
+                    ),
+                ])),
+                None => {}
+            }
+        }
+        if let Some(jj) = &refs.jj {
+            if jj.behind.is_none() {
+                lines.push(Line::from(vec![
+                    label("behind"),
+                    Span::styled(
+                        "? (behind target not identifiable)".to_string(),
+                        Style::default().fg(DIM),
+                    ),
+                ]));
+            }
+            if jj.attention.has_any() {
+                let mut parts = Vec::new();
+                if jj.attention.conflicted_commits > 0 {
+                    parts.push(format!(
+                        "{} conflicted commit{}",
+                        jj.attention.conflicted_commits,
+                        if jj.attention.conflicted_commits == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ));
+                }
+                if jj.attention.divergent_changes > 0 {
+                    parts.push(format!(
+                        "{} divergent change{}",
+                        jj.attention.divergent_changes,
+                        if jj.attention.divergent_changes == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ));
+                }
+                if jj.attention.conflicted_bookmarks > 0 {
+                    parts.push(format!(
+                        "{} conflicted bookmark{}",
+                        jj.attention.conflicted_bookmarks,
+                        if jj.attention.conflicted_bookmarks == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ));
+                }
+                if jj.attention.stale_working_copy {
+                    parts.push("stale working copy (run `jj workspace update-stale`)".into());
+                }
+                lines.push(Line::from(vec![
+                    label("attention"),
+                    Span::styled(parts.join(", "), Style::default().fg(TROUBLE)),
+                ]));
+            }
         }
         if refs.stashes > 0 {
             lines.push(Line::from(vec![

@@ -49,7 +49,7 @@ impl Filter {
             Filter::Released => repo.release_state() == ReleaseState::Released,
             Filter::Held => repo.release_state() == ReleaseState::Held,
             Filter::Behind => repo.behind_total() > 0,
-            Filter::Conflicted => f.conflicted,
+            Filter::Conflicted => f.conflicted || f.divergent || f.stale,
             Filter::InProgress => f.in_progress,
             Filter::Detached => f.detached,
             Filter::NoRemote => f.no_remote,
@@ -424,7 +424,7 @@ fn state_rank(repo: &RepoStatus) -> u8 {
     let f = repo.flags();
     if f.error {
         7
-    } else if f.conflicted {
+    } else if f.conflicted || f.divergent || f.stale {
         6
     } else if f.in_progress {
         5

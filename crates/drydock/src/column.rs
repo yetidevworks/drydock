@@ -284,11 +284,10 @@ impl Column {
                 fmt::count(repo.branch_unpushed()),
                 repo.other_branches_unpushed(),
             ),
-            // `?` rather than `·` when nothing has ever fetched: the count is
-            // zero because there was nothing to compare against, not because
-            // the remote has nothing new. Same reading as CHANGES' `?`.
+            // `?` rather than `·` when nothing has ever fetched (git) or when
+            // `behind_revset` could not identify a target (jj).
             Column::Behind => {
-                if repo.behind_total() == 0 && repo.never_fetched() {
+                if repo.behind_unknown() {
                     "?".into()
                 } else {
                     fmt::marked(
