@@ -21,7 +21,8 @@ use crate::config::Config;
 use crate::discover::{self, Discovered};
 use crate::git;
 use crate::hold::{self, Holds};
-use crate::model::{RepoStatus, VisibilityInfo};
+use crate::jj;
+use crate::model::{RepoStatus, VcsKind, VisibilityInfo};
 use crate::provider;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,7 +105,11 @@ pub enum WorkOutcome {
 /// a stale row beats a blank one.
 async fn fill_refs(status: &mut RepoStatus, cfg: &Config, cached: Option<&RepoStatus>) -> bool {
     status.refs_probed_at = git::now_unix();
-    match git::probe_refs(&status.root, cfg).await {
+    let result = match status.vcs {
+        VcsKind::Git => git::probe_refs(&status.root, cfg).await,
+        VcsKind::Jj => jj::probe_refs(&status.root, cfg).await,
+    };
+    match result {
         Ok(refs) => {
             status.refs = Some(refs);
             true
@@ -150,6 +155,32 @@ async fn fill_work(
     // repo that is behaving exactly as intended.
     if status.is_bare() {
         return WorkOutcome::Skipped;
+    }
+
+    if status.vcs.is_jj() {
+        if tier == Tier::Refs {
+            if let Some(prev) = cached {
+                status.work = prev.work.clone();
+                status.work_key = prev.work_key.clone();
+                status.work_probed_at = prev.work_probed_at;
+            }
+            return WorkOutcome::Skipped;
+        }
+        let _permit = work_permit.acquire().await;
+        return match jj::probe_work(&status.root, &cfg.status, cfg.jj.snapshot).await {
+            Ok((work, stale)) => {
+                status.work = Some(work);
+                if let Some(jj_info) = status.refs.as_mut().and_then(|r| r.jj.as_mut()) {
+                    jj_info.attention.stale_working_copy = stale;
+                }
+                status.work_probed_at = git::now_unix();
+                WorkOutcome::Scanned
+            }
+            Err(err) => {
+                status.error = Some(format!("{err:#}"));
+                WorkOutcome::Skipped
+            }
+        };
     }
 
     let head_sha = status
@@ -436,6 +467,7 @@ pub async fn probe_one(
     force: bool,
 ) -> RepoStatus {
     let mut status = RepoStatus::new(d.root.clone(), d.group.clone(), d.name.clone());
+    status.vcs = d.vcs;
     let unlimited = Semaphore::new(1);
     if fill_refs(&mut status, cfg, cached).await {
         fill_work(&mut status, cfg, cached, tier, force, &unlimited).await;
@@ -593,6 +625,7 @@ pub async fn sweep_repos(
         set.spawn(async move {
             let previous = cached.get(&d.root);
             let mut status = RepoStatus::new(d.root.clone(), d.group.clone(), d.name.clone());
+            status.vcs = d.vcs;
             status.hold = holds.get(&d.root).cloned();
 
             let ok = {

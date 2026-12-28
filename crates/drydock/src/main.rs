@@ -9,6 +9,7 @@ mod fmt;
 mod gh;
 mod git;
 mod hold;
+mod jj;
 mod model;
 mod paths;
 mod probe;
@@ -295,14 +296,14 @@ async fn cmd_list(args: ListArgs, roots: &[String]) -> Result<()> {
 
 async fn cmd_status(path: Option<String>, json: bool, roots: &[String]) -> Result<()> {
     let cfg = load_config(roots);
-    let root = resolve_repo(path)?;
+    let (root, vcs) = resolve_repo(path, cfg.jj.enabled)?;
 
     let (group, name) = split_for_display(&cfg, &root);
     let discovered = discover::Discovered {
         root: root.clone(),
         group,
         name,
-        vcs: model::VcsKind::Git,
+        vcs,
     };
     let cached = cache::load();
     // Forced: one repo asked about by name is worth the scan, and a cached
@@ -508,10 +509,17 @@ async fn cmd_scan_one(
     let mut dropped: Vec<RepoStatus> = Vec::new();
     let mut families: Vec<git::Family> = Vec::new();
     if target.exists() {
-        let root = find_repo_root(&target)
+        let (root, vcs) = find_repo_root(&target, cfg.jj.enabled)
             .ok_or_else(|| anyhow!("No git repo at or above {}", paths::contract(&target)))?;
-        let family = git::worktree_family(&root)
-            .ok_or_else(|| anyhow!("{} has no readable .git", paths::contract(&root)))?;
+        let family = if vcs.is_jj() {
+            git::Family {
+                origin: root.clone(),
+                members: vec![root],
+            }
+        } else {
+            git::worktree_family(&root)
+                .ok_or_else(|| anyhow!("{} has no readable .git", paths::contract(&root)))?
+        };
         families.push(family);
     } else {
         let gone: Vec<PathBuf> = cache
@@ -691,13 +699,13 @@ async fn cmd_groups(json: bool, roots: &[String]) -> Result<()> {
 
 /// Find a repo the way `status` does, so every command that takes a path
 /// agrees about what "." means and about which root a hold is filed under.
-fn resolve_repo(path: Option<String>) -> Result<PathBuf> {
+fn resolve_repo(path: Option<String>, jj_enabled: bool) -> Result<(PathBuf, model::VcsKind)> {
     let start = match path {
         Some(p) => paths::expand(&p),
         None => std::env::current_dir().context("Reading the current directory")?,
     };
     let start = start.canonicalize().unwrap_or(start);
-    find_repo_root(&start)
+    find_repo_root(&start, jj_enabled)
         .ok_or_else(|| anyhow!("No git repo at or above {}", paths::contract(&start)))
 }
 
@@ -705,18 +713,23 @@ fn resolve_repo(path: Option<String>) -> Result<PathBuf> {
 /// nothing here needs a working-tree scan.
 async fn probe_refs_only(cfg: &config::Config, root: &Path) -> RepoStatus {
     let (group, name) = split_for_display(cfg, root);
+    let vcs = if cfg.jj.enabled && root.join(".jj").exists() {
+        model::VcsKind::Jj
+    } else {
+        model::VcsKind::Git
+    };
     let discovered = discover::Discovered {
         root: root.to_path_buf(),
         group,
         name,
-        vcs: model::VcsKind::Git,
+        vcs,
     };
     probe::probe_one(&discovered, cfg, None, Tier::Refs, true).await
 }
 
 async fn cmd_hold(path: Option<String>, note: Option<String>, roots: &[String]) -> Result<()> {
     let cfg = load_config(roots);
-    let root = resolve_repo(path)?;
+    let (root, _) = resolve_repo(path, cfg.jj.enabled)?;
     let status = probe_refs_only(&cfg, &root).await;
 
     let Some(sha) = status.head_sha().map(|s| s.to_string()) else {
@@ -776,8 +789,9 @@ fn commits_note(count: u32) -> String {
     format!("{count} commit{}", if count == 1 { "" } else { "s" })
 }
 
-async fn cmd_unhold(path: Option<String>, _roots: &[String]) -> Result<()> {
-    let root = resolve_repo(path)?;
+async fn cmd_unhold(path: Option<String>, roots: &[String]) -> Result<()> {
+    let cfg = load_config(roots);
+    let (root, _) = resolve_repo(path, cfg.jj.enabled)?;
     let mut holds = hold::load();
     match holds.remove(&root) {
         Some(held) => {
@@ -972,15 +986,18 @@ fn cmd_config(command: ConfigCommands, roots: &[String]) -> Result<()> {
 }
 
 /// Walk up from a path looking for a checkout.
-fn find_repo_root(start: &Path) -> Option<PathBuf> {
+fn find_repo_root(start: &Path, jj_enabled: bool) -> Option<(PathBuf, model::VcsKind)> {
     let mut current = if start.is_dir() {
         start.to_path_buf()
     } else {
         start.parent()?.to_path_buf()
     };
     loop {
+        if jj_enabled && current.join(".jj").exists() {
+            return Some((current, model::VcsKind::Jj));
+        }
         if current.join(".git").exists() {
-            return Some(current);
+            return Some((current, model::VcsKind::Git));
         }
         current = current.parent()?.to_path_buf();
     }

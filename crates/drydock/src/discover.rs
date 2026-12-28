@@ -21,7 +21,6 @@ pub struct Discovered {
     pub root: PathBuf,
     pub group: String,
     pub name: String,
-    #[allow(dead_code)]
     pub vcs: VcsKind,
 }
 
@@ -89,18 +88,24 @@ fn walk_root(
         };
 
         let mut children: Vec<(PathBuf, bool)> = Vec::new();
-        let mut is_repo = false;
+        let mut has_git = false;
+        let mut has_jj = false;
 
         for entry in entries.flatten() {
             let name = entry.file_name();
             let name = name.to_string_lossy();
             let path = entry.path();
 
+            if name == ".jj" && cfg.jj.enabled {
+                has_jj = true;
+                continue;
+            }
+
             if name == ".git" {
                 // Either a directory, or a file pointing elsewhere for a
                 // worktree or submodule. `git::resolve_git_dir` handles both,
                 // so the distinction doesn't need recording here.
-                is_repo = true;
+                has_git = true;
                 continue;
             }
 
@@ -141,7 +146,15 @@ fn walk_root(
             children.push((path, is_symlink));
         }
 
-        if is_repo {
+        let detected_vcs = if cfg.jj.enabled && has_jj {
+            Some(VcsKind::Jj)
+        } else if has_git {
+            Some(VcsKind::Git)
+        } else {
+            None
+        };
+
+        if let Some(vcs) = detected_vcs {
             // Canonicalize so a symlinked path and its target can't both land
             // in the list. The root itself counts too, so a single checkout
             // like `~/.dotfiles` can be a root of its own.
@@ -152,15 +165,16 @@ fn walk_root(
                     root: dir.clone(),
                     group,
                     name,
-                    vcs: VcsKind::Git,
+                    vcs,
                 });
             }
-            // A bare repo has no working tree, so nothing can be nested
+            // A bare git repo has no working tree, so nothing can be nested
             // *inside* one — which is the only thing `follow_nested_repos`
             // guards against. Its subdirectories are almost always its
             // worktrees, which is the entire point of the bare-plus-worktrees
-            // layout, so descend regardless of the setting.
-            if !cfg.follow_nested_repos && !git::is_bare(&dir) {
+            // layout, so descend regardless of the setting. jj repos are never
+            // bare.
+            if !cfg.follow_nested_repos && (vcs.is_jj() || !git::is_bare(&dir)) {
                 continue;
             }
         }
@@ -185,9 +199,13 @@ fn walk_root(
 /// unless `follow_nested_repos` is on.
 pub fn admit(cfg: &Config, path: &Path) -> Option<Discovered> {
     let path = path.canonicalize().ok()?;
-    if !path.join(".git").exists() {
+    let vcs = if cfg.jj.enabled && path.join(".jj").exists() {
+        VcsKind::Jj
+    } else if path.join(".git").exists() {
+        VcsKind::Git
+    } else {
         return None;
-    }
+    };
     let excludes = build_excludes(&cfg.exclude).ok()?;
     let prune: HashSet<String> = cfg.prune_names().into_iter().collect();
     for root in cfg.root_paths() {
@@ -203,7 +221,7 @@ pub fn admit(cfg: &Config, path: &Path) -> Option<Discovered> {
             root: path,
             group,
             name,
-            vcs: VcsKind::Git,
+            vcs,
         });
     }
     None
@@ -224,7 +242,9 @@ fn reachable(
     for component in rel.components() {
         // Every directory above the repo, the root included, has to be one
         // the walk keeps descending through.
-        if dir.join(".git").exists() && !cfg.follow_nested_repos && !git::is_bare(&dir) {
+        let blocks = (cfg.jj.enabled && dir.join(".jj").exists())
+            || (dir.join(".git").exists() && !git::is_bare(&dir));
+        if blocks && !cfg.follow_nested_repos {
             return false;
         }
         let name = component.as_os_str().to_string_lossy();

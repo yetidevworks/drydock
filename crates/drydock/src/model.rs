@@ -26,7 +26,6 @@ impl VcsKind {
         matches!(self, VcsKind::Git)
     }
 
-    #[allow(dead_code)]
     pub fn is_jj(&self) -> bool {
         matches!(self, VcsKind::Jj)
     }
