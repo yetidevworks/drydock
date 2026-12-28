@@ -670,6 +670,7 @@ mod tests {
             is_bare: false,
             is_shallow: false,
             worktree_of: None,
+            jj: None,
         });
 
         let v = view(&repo, 1_000);
@@ -709,6 +710,7 @@ mod tests {
             is_bare: false,
             is_shallow: false,
             worktree_of: None,
+            jj: None,
         });
         repo.hold = Some(crate::hold::Hold {
             // What `branch()` puts on the fixture's only branch.
@@ -731,6 +733,52 @@ mod tests {
         assert!(summary.contains("0 need release"), "{summary}");
         assert!(summary.contains("0 need attention"), "{summary}");
         assert!(summary.contains("1 held"), "{summary}");
+    }
+
+    #[test]
+    fn git_json_and_cache_omit_jj_fields_and_load_legacy_entries() {
+        let mut repo = RepoStatus::new("/tmp/x".into(), "g".into(), "r".into());
+        repo.refs = Some(crate::model::RefsInfo {
+            head: crate::model::Head::Branch("main".into()),
+            branches: vec![branch("main", 0, 0)],
+            last_commit: None,
+            stashes: 0,
+            operation: None,
+            newest_tag: None,
+            described_tag: None,
+            commits_since_tag: Some(0),
+            since_tag_subjects: Vec::new(),
+            tags_orphaned: false,
+            index_mtime: None,
+            fetched_at: Some(1_000),
+            remote_url: None,
+            changelog: None,
+            is_bare: false,
+            is_shallow: false,
+            worktree_of: None,
+            jj: None,
+        });
+        repo.work_key = Some(crate::model::WorkKey {
+            head_sha: Some("abc1234".into()),
+            index_mtime: Some(10),
+            index_size: Some(20),
+            info_exclude_mtime: None,
+            global_excludes_mtime: None,
+            jj: None,
+        });
+
+        let cached_json = serde_json::to_string(&repo).unwrap();
+        assert!(!cached_json.contains("\"vcs\""), "{cached_json}");
+        assert!(!cached_json.contains("\"jj\""), "{cached_json}");
+
+        let round_trip: RepoStatus = serde_json::from_str(&cached_json).unwrap();
+        assert_eq!(round_trip.vcs, crate::model::VcsKind::Git);
+        assert!(round_trip.refs.as_ref().unwrap().jj.is_none());
+        assert!(round_trip.work_key.as_ref().unwrap().jj.is_none());
+
+        let detail = detail_json(&repo, 1_000).unwrap();
+        assert!(!detail.contains("\"vcs\""), "{detail}");
+        assert!(!detail.contains("\"jj\""), "{detail}");
     }
 
     fn branch(name: &str, ahead: u32, behind: u32) -> crate::model::BranchInfo {

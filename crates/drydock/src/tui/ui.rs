@@ -1948,6 +1948,7 @@ mod tests {
             is_bare: false,
             is_shallow: false,
             worktree_of: Some(format!("/p/grav/{origin}").into()),
+            jj: None,
         });
         repo
     }

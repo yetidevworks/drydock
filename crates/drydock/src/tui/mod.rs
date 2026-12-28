@@ -939,6 +939,7 @@ fn reprobe_paths(app: &mut App, paths: Vec<PathBuf>, tx: &mpsc::UnboundedSender<
                 root: root.clone(),
                 group,
                 name,
+                vcs: crate::model::VcsKind::Git,
             };
             // Forced: the watcher only flags a repo because a file under it
             // changed, and the cache key would not notice an unstaged edit.
@@ -1536,6 +1537,7 @@ fn spawn_fetch(app: &App, tx: &mpsc::UnboundedSender<Input>, roots: Vec<PathBuf>
                     root: root.clone(),
                     group: previous.group.clone(),
                     name: previous.name.clone(),
+                    vcs: previous.vcs,
                 };
                 let status = probe::probe_one(&d, &cfg, Some(&previous), Tier::Refs, false).await;
                 let _ = tx.send(Input::Probe(probe::Event::Refs(Box::new(status))));
@@ -2094,6 +2096,7 @@ mod tests {
                 is_bare: false,
                 is_shallow: false,
                 worktree_of: None,
+                jj: None,
             };
             // The last one has no remote, so there's nothing to fetch from.
             if i == 2 {
@@ -2145,6 +2148,7 @@ mod tests {
             is_bare: false,
             is_shallow: false,
             worktree_of: None,
+            jj: None,
         });
         repo
     }

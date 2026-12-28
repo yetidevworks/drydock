@@ -12,6 +12,26 @@ use std::path::PathBuf;
 
 use crate::hold::Hold;
 
+/// Which VCS backend owns a repository.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VcsKind {
+    #[default]
+    Git,
+    Jj,
+}
+
+impl VcsKind {
+    pub fn is_git(&self) -> bool {
+        matches!(self, VcsKind::Git)
+    }
+
+    #[allow(dead_code)]
+    pub fn is_jj(&self) -> bool {
+        matches!(self, VcsKind::Jj)
+    }
+}
+
 /// Where HEAD is pointing.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Head {
@@ -21,6 +41,11 @@ pub enum Head {
     Detached { sha: String },
     /// A fresh repo with no commits yet.
     Unborn,
+    /// A Jujutsu working-copy commit, identified by change id and nearby bookmarks.
+    Jj {
+        change_id: String,
+        bookmarks: Vec<String>,
+    },
 }
 
 impl Head {
@@ -29,6 +54,16 @@ impl Head {
             Head::Branch(b) => b.clone(),
             Head::Detached { sha } => format!("@{sha}"),
             Head::Unborn => "(unborn)".into(),
+            Head::Jj {
+                change_id,
+                bookmarks,
+            } => {
+                if bookmarks.is_empty() {
+                    change_id.clone()
+                } else {
+                    format!("{change_id} ({})", bookmarks.join(", "))
+                }
+            }
         }
     }
 
@@ -107,6 +142,41 @@ pub struct ChangelogInfo {
     pub unreleased_blocks: u32,
 }
 
+/// jj-specific attention signals kept separate from working-copy file counts.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JjAttention {
+    pub conflicted_commits: u32,
+    pub divergent_changes: u32,
+    pub conflicted_bookmarks: u32,
+    pub stale_working_copy: bool,
+}
+
+impl JjAttention {
+    #[allow(dead_code)]
+    pub fn has_conflicts(&self) -> bool {
+        self.conflicted_commits > 0 || self.conflicted_bookmarks > 0
+    }
+
+    #[allow(dead_code)]
+    pub fn has_any(&self) -> bool {
+        self.has_conflicts() || self.divergent_changes > 0 || self.stale_working_copy
+    }
+}
+
+/// jj-specific tier-1 metadata stored alongside [`RefsInfo`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JjInfo {
+    /// `@-` commit id, or sorted comma-joined parent commit ids for a merge `@`.
+    pub hold_pin: Option<String>,
+    pub unpushed: u32,
+    /// `None` when `behind_revset` cannot be evaluated or resolves only to `root()`, rendering `?`.
+    pub behind: Option<u32>,
+    pub attention: JjAttention,
+    pub is_colocated: bool,
+    /// Canonical `.jj/repo` directory path.
+    pub repo_id: PathBuf,
+}
+
 /// Tier 1: everything derivable from `.git` without touching the working tree.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RefsInfo {
@@ -147,6 +217,9 @@ pub struct RefsInfo {
     /// existed, which simply read as not-a-worktree until the next probe.
     #[serde(default)]
     pub worktree_of: Option<PathBuf>,
+    /// jj-specific metadata. Absent for git repos so their cache and JSON stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jj: Option<JjInfo>,
 }
 
 impl RefsInfo {
@@ -181,11 +254,14 @@ impl RefsInfo {
     }
 
     pub fn newest_commit_at(&self) -> i64 {
-        self.branches
+        let branch_max = self
+            .branches
             .iter()
             .map(|b| b.committed_at)
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        let head_at = self.last_commit.as_ref().map(|c| c.at).unwrap_or(0);
+        branch_max.max(head_at)
     }
 }
 
@@ -231,6 +307,19 @@ impl WorkInfo {
     }
 }
 
+/// jj-specific cache validity fingerprint for tier 2.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JjWorkKey {
+    pub op_heads: Vec<String>,
+    pub checkout_mtime: Option<i64>,
+    pub checkout_size: Option<u64>,
+    pub tree_state_mtime: Option<i64>,
+    pub tree_state_size: Option<u64>,
+    pub git_head_mtime: Option<i64>,
+    pub git_index_mtime: Option<i64>,
+    pub git_index_size: Option<u64>,
+}
+
 /// Cache validity key for tier 2. If HEAD, the index and the ignore rules
 /// outside the working tree are unchanged, a cached working-tree result is
 /// still good.
@@ -245,6 +334,9 @@ pub struct WorkKey {
     pub info_exclude_mtime: Option<i64>,
     #[serde(default)]
     pub global_excludes_mtime: Option<i64>,
+    /// jj-specific cache fingerprint. Absent for git repos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jj: Option<JjWorkKey>,
 }
 
 /// Why a repo's activity timestamp is what it is, so the age column can always
@@ -462,6 +554,11 @@ pub struct RepoStatus {
     /// agrees about the release state without going back to disk.
     #[serde(default)]
     pub hold: Option<Hold>,
+
+    /// Which backend owns this repo. Omitted when serialized for git repos so
+    /// existing cache files and JSON outputs stay unchanged.
+    #[serde(default, skip_serializing_if = "VcsKind::is_git")]
+    pub vcs: VcsKind,
 }
 
 impl RepoStatus {
@@ -478,6 +575,7 @@ impl RepoStatus {
             work_key: None,
             visibility: None,
             hold: None,
+            vcs: VcsKind::Git,
         }
     }
 

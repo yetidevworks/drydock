@@ -58,6 +58,7 @@ pub struct Config {
     pub remote: RemoteConfig,
     pub visibility: VisibilityConfig,
     pub release: ReleaseConfig,
+    pub jj: JjConfig,
     pub ui: UiConfig,
     pub keys: KeysConfig,
 }
@@ -82,6 +83,7 @@ impl Default for Config {
             remote: RemoteConfig::default(),
             visibility: VisibilityConfig::default(),
             release: ReleaseConfig::default(),
+            jj: JjConfig::default(),
             ui: UiConfig::default(),
             keys: KeysConfig::default(),
         }
@@ -236,6 +238,40 @@ impl Default for ReleaseConfig {
                 "CHANGELOG".into(),
                 "changelog.md".into(),
             ],
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum JjSnapshotMode {
+    #[default]
+    Unrecorded,
+    Record,
+    Off,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JjConfig {
+    /// Enable native Jujutsu (jj) repository detection and probing. Off by
+    /// default so existing git-only fleets see zero behavior change.
+    pub enabled: bool,
+    /// How Tier 2 working-copy probes interact with jj snapshots.
+    pub snapshot: JjSnapshotMode,
+    /// Opt-in for bulk and scheduled fetches of jj repos.
+    pub fetch_fleet: bool,
+    /// Target revset for the BEHIND column.
+    pub behind_revset: String,
+}
+
+impl Default for JjConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            snapshot: JjSnapshotMode::Unrecorded,
+            fetch_fleet: false,
+            behind_revset: "trunk()".into(),
         }
     }
 }
@@ -645,5 +681,34 @@ mod tests {
         let back: Config = toml::from_str(&body).unwrap();
         assert_eq!(back.roots, cfg.roots);
         assert_eq!(back.max_depth, cfg.max_depth);
+        assert!(!back.jj.enabled);
+        assert_eq!(back.jj.snapshot, JjSnapshotMode::Unrecorded);
+        assert!(!back.jj.fetch_fleet);
+        assert_eq!(back.jj.behind_revset, "trunk()");
+    }
+
+    #[test]
+    fn existing_config_without_jj_uses_defaults() {
+        let cfg: Config = toml::from_str("roots = [\"~/Projects\"]\n").unwrap();
+        assert!(!cfg.jj.enabled);
+        assert_eq!(cfg.jj.snapshot, JjSnapshotMode::Unrecorded);
+        assert!(!cfg.jj.fetch_fleet);
+        assert_eq!(cfg.jj.behind_revset, "trunk()");
+    }
+
+    #[test]
+    fn jj_snapshot_modes_round_trip() {
+        for (raw, expected) in [
+            ("unrecorded", JjSnapshotMode::Unrecorded),
+            ("record", JjSnapshotMode::Record),
+            ("off", JjSnapshotMode::Off),
+        ] {
+            let input = format!("[jj]\nenabled = true\nsnapshot = \"{raw}\"\n");
+            let cfg: Config = toml::from_str(&input).unwrap();
+            assert!(cfg.jj.enabled);
+            assert_eq!(cfg.jj.snapshot, expected);
+            let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+            assert_eq!(back.jj.snapshot, expected);
+        }
     }
 }

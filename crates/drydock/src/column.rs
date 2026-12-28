@@ -444,6 +444,7 @@ mod tests {
             is_bare: false,
             is_shallow: false,
             worktree_of: None,
+            jj: None,
         });
         assert_eq!(Column::Behind.cell(&repo, 0, false), "?");
         assert_eq!(Column::Fetched.cell(&repo, 0, false), "never");
@@ -489,6 +490,7 @@ mod tests {
             is_bare: false,
             is_shallow: false,
             worktree_of: None,
+            jj: None,
         });
 
         // master is in sync, and says so -- with `*` so the topic branch
@@ -565,6 +567,7 @@ mod tests {
             is_bare: true,
             is_shallow: false,
             worktree_of: None,
+            jj: None,
         });
         assert_eq!(Column::Stashes.cell(&repo, 0, false), "·");
 

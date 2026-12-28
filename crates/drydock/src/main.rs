@@ -302,6 +302,7 @@ async fn cmd_status(path: Option<String>, json: bool, roots: &[String]) -> Resul
         root: root.clone(),
         group,
         name,
+        vcs: model::VcsKind::Git,
     };
     let cached = cache::load();
     // Forced: one repo asked about by name is worth the scan, and a cached
@@ -708,6 +709,7 @@ async fn probe_refs_only(cfg: &config::Config, root: &Path) -> RepoStatus {
         root: root.to_path_buf(),
         group,
         name,
+        vcs: model::VcsKind::Git,
     };
     probe::probe_one(&discovered, cfg, None, Tier::Refs, true).await
 }

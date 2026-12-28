@@ -14,12 +14,15 @@ use std::path::{Path, PathBuf};
 
 use crate::config::Config;
 use crate::git;
+use crate::model::VcsKind;
 
 #[derive(Clone, Debug)]
 pub struct Discovered {
     pub root: PathBuf,
     pub group: String,
     pub name: String,
+    #[allow(dead_code)]
+    pub vcs: VcsKind,
 }
 
 #[derive(Debug, Default)]
@@ -149,6 +152,7 @@ fn walk_root(
                     root: dir.clone(),
                     group,
                     name,
+                    vcs: VcsKind::Git,
                 });
             }
             // A bare repo has no working tree, so nothing can be nested
@@ -199,6 +203,7 @@ pub fn admit(cfg: &Config, path: &Path) -> Option<Discovered> {
             root: path,
             group,
             name,
+            vcs: VcsKind::Git,
         });
     }
     None

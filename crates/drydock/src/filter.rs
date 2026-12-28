@@ -567,6 +567,7 @@ mod tests {
             is_bare: false,
             is_shallow: false,
             worktree_of: None,
+            jj: None,
         });
         r.work = Some(WorkInfo {
             staged: 0,

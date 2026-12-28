@@ -671,6 +671,7 @@ mod tests {
             root: PathBuf::from("/p").join(group).join("r"),
             group: group.to_string(),
             name: "r".into(),
+            vcs: crate::model::VcsKind::Git,
         };
         let acme = repo("acme");
         let other = repo("other");
@@ -703,6 +704,7 @@ mod tests {
             is_bare,
             is_shallow: false,
             worktree_of: None,
+            jj: None,
         });
         status
     }
@@ -872,6 +874,7 @@ mod tests {
             is_bare: false,
             is_shallow: false,
             worktree_of: None,
+            jj: None,
         });
         status
     }

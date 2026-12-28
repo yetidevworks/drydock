@@ -186,7 +186,7 @@ pub fn is_bare(root: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn mtime_secs(path: &Path) -> Option<i64> {
+pub(crate) fn mtime_secs(path: &Path) -> Option<i64> {
     std::fs::metadata(path)
         .ok()?
         .modified()
@@ -196,7 +196,7 @@ fn mtime_secs(path: &Path) -> Option<i64> {
         .map(|d| d.as_secs() as i64)
 }
 
-fn file_size(path: &Path) -> Option<u64> {
+pub(crate) fn file_size(path: &Path) -> Option<u64> {
     std::fs::metadata(path).ok().map(|m| m.len())
 }
 
@@ -228,6 +228,7 @@ pub fn work_key(root: &Path, head_sha: Option<String>) -> WorkKey {
         index_size: file_size(&index),
         info_exclude_mtime: mtime_secs(&common_git_dir(&git_dir).join("info/exclude")),
         global_excludes_mtime: global_excludes_file().and_then(mtime_secs),
+        jj: None,
     }
 }
 
@@ -238,7 +239,7 @@ pub fn work_key(root: &Path, head_sha: Option<String>) -> WorkKey {
 /// Resolved once per process, since `work_key` runs for every repo on every
 /// sweep. Only the path is fixed; its mtime is read fresh each time, so edits
 /// to the file are still seen.
-fn global_excludes_file() -> Option<&'static Path> {
+pub(crate) fn global_excludes_file() -> Option<&'static Path> {
     static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
     PATH.get_or_init(|| {
         let configured = std::process::Command::new("git")
@@ -356,7 +357,7 @@ pub async fn probe_refs(root: &Path, cfg: &Config) -> Result<RefsInfo> {
                 subject: b.subject.clone(),
                 author: String::new(),
             }),
-        Head::Detached { .. } => None,
+        Head::Detached { .. } | Head::Jj { .. } => None,
     };
     // Detached HEAD isn't in refs/heads, so it needs its own lookup. Same for
     // a branch whose ref somehow didn't come back above.
@@ -406,6 +407,7 @@ pub async fn probe_refs(root: &Path, cfg: &Config) -> Result<RefsInfo> {
         is_bare: cfg_scan.bare,
         is_shallow,
         worktree_of: worktree_origin(&git_dir),
+        jj: None,
     };
 
     if cfg.release.read_changelog {
@@ -599,7 +601,7 @@ async fn describe_since_tag(
 
 /// Compile the release tag glob. `None` means "match everything", so an
 /// unparseable pattern degrades to no filtering rather than to no tags.
-fn compile_tag_pattern(pattern: &str) -> Option<globset::GlobMatcher> {
+pub(crate) fn compile_tag_pattern(pattern: &str) -> Option<globset::GlobMatcher> {
     if pattern.is_empty() || pattern == "*" {
         return None;
     }
@@ -641,9 +643,9 @@ fn detect_operation(git_dir: &Path) -> Option<Operation> {
 }
 
 #[derive(Default)]
-struct GitConfigScan {
-    remote_url: Option<String>,
-    bare: bool,
+pub(crate) struct GitConfigScan {
+    pub(crate) remote_url: Option<String>,
+    pub(crate) bare: bool,
 }
 
 /// Whether this git directory belongs to a linked worktree rather than to the
@@ -747,16 +749,11 @@ pub fn worktree_family(root: &Path) -> Option<Family> {
     Some(Family { origin, members })
 }
 
-/// Pull the bits of `.git/config` worth having without paying for a `git
-/// config` process. `origin` wins if present, otherwise the first remote found.
-fn scan_git_config(git_dir: &Path) -> GitConfigScan {
+/// Parse a git `config` file at an explicit path. `origin` wins if present,
+/// otherwise the first remote found.
+pub(crate) fn scan_git_config_file(config_path: &Path) -> GitConfigScan {
     let mut scan = GitConfigScan::default();
-    // `core.bare` describes the repository, but a linked worktree of a bare
-    // repo has a working tree of its own -- only the checkout that owns the
-    // git directory can be the bare one. Settled before reading anything,
-    // because the config below is the *shared* one and would say `true`.
-    let linked = is_linked_worktree(git_dir);
-    let body = match std::fs::read_to_string(common_git_dir(git_dir).join("config")) {
+    let body = match std::fs::read_to_string(config_path) {
         Ok(b) => b,
         Err(_) => return scan,
     };
@@ -801,6 +798,18 @@ fn scan_git_config(git_dir: &Path) -> GitConfigScan {
     if scan.remote_url.is_none() {
         scan.remote_url = first_remote;
     }
+    scan
+}
+
+/// Pull the bits of `.git/config` worth having without paying for a `git
+/// config` process. `origin` wins if present, otherwise the first remote found.
+fn scan_git_config(git_dir: &Path) -> GitConfigScan {
+    // `core.bare` describes the repository, but a linked worktree of a bare
+    // repo has a working tree of its own -- only the checkout that owns the
+    // git directory can be the bare one. Settled before reading anything,
+    // because the config below is the *shared* one and would say `true`.
+    let linked = is_linked_worktree(git_dir);
+    let mut scan = scan_git_config_file(&common_git_dir(git_dir).join("config"));
     if linked {
         scan.bare = false;
     }
@@ -835,7 +844,11 @@ pub fn quick_remote_url(root: &Path) -> Option<String> {
 
 /// Compare the top version heading in the changelog against the tags that
 /// exist. A changelog sitting above its newest tag is an in-flight release.
-fn read_changelog(root: &Path, refs: &RefsInfo, cfg: &ReleaseConfig) -> Option<ChangelogInfo> {
+pub(crate) fn read_changelog(
+    root: &Path,
+    refs: &RefsInfo,
+    cfg: &ReleaseConfig,
+) -> Option<ChangelogInfo> {
     let path = cfg
         .changelog_files
         .iter()
@@ -1339,6 +1352,7 @@ mod tests {
             is_bare: false,
             is_shallow: false,
             worktree_of: None,
+            jj: None,
         }
     }
 
