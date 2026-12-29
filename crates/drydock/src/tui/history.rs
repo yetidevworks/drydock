@@ -256,6 +256,10 @@ impl HistoryView {
             .unwrap_or(0)
     }
 
+    pub fn is_jj(&self) -> bool {
+        self.vcs.is_jj()
+    }
+
     /// Whether anything is still on its way, so the spinner keeps turning.
     pub fn loading(&self) -> bool {
         self.log.is_none() || self.changes_task.is_some()
@@ -423,11 +427,19 @@ fn request_log(view: &mut HistoryView, tx: &mpsc::UnboundedSender<Input>) {
     let (root, vcs, seq, scope) = (view.root.clone(), view.vcs, view.log_seq, view.scope);
     let upstream = view.upstream.clone();
     let behind_revset = view.behind_revset.clone();
+    let snapshot_mode = view.snapshot_mode;
     let tx = tx.clone();
     view.log_task = Some(tokio::spawn(async move {
-        let result = commits::load_log(&root, vcs, upstream.as_deref(), &behind_revset, scope)
-            .await
-            .map_err(|e| format!("{e:#}"));
+        let result = commits::load_log(
+            &root,
+            vcs,
+            upstream.as_deref(),
+            &behind_revset,
+            snapshot_mode,
+            scope,
+        )
+        .await
+        .map_err(|e| format!("{e:#}"));
         let _ = tx.send(Input::History(Box::new(Loaded::Log { root, seq, result })));
     }));
 }
@@ -526,7 +538,12 @@ pub fn on_repo_update(app: &mut App, root: &Path, tx: &mpsc::UnboundedSender<Inp
         return;
     }
 
-    let fingerprint = Fingerprint::of(repo);
+    let mut fingerprint = Fingerprint::of(repo);
+    // An interim Event::Refs during a sweep has no work_key yet; keep the
+    // previous op_heads so open jj history views don't reload twice per sweep.
+    if view.vcs.is_jj() && repo.work_key.is_none() {
+        fingerprint.op_heads = view.fingerprint.op_heads.clone();
+    }
     if view.vcs.is_jj() {
         view.branch = repo.branch_label();
     }
@@ -563,6 +580,7 @@ pub async fn open_now(app: &mut App, wrap: bool) {
         view.vcs,
         view.upstream.as_deref(),
         &view.behind_revset,
+        view.snapshot_mode,
         view.scope,
     )
     .await
@@ -844,9 +862,15 @@ fn render_list(f: &mut Frame, app: &App, view: &HistoryView, area: Rect) {
             let selected = i == view.cursor;
             Some(match view.row(i)? {
                 Row::Uncommitted => uncommitted_line(view, width, selected),
-                Row::Commit(graph, commit) => {
-                    commit_line(graph, commit, view.graph_width, width, app.now, selected)
-                }
+                Row::Commit(graph, commit) => commit_line(
+                    graph,
+                    commit,
+                    view.graph_width,
+                    width,
+                    app.now,
+                    selected,
+                    view.vcs.is_jj(),
+                ),
                 Row::Graph(graph) => Line::from(graph_spans(graph, None, view.graph_width)),
             })
         })
@@ -900,6 +924,7 @@ fn commit_line(
     width: usize,
     now: i64,
     selected: bool,
+    is_jj: bool,
 ) -> Line<'static> {
     let mut spans = graph_spans(graph, Some(commit), graph_width);
 
@@ -925,7 +950,7 @@ fn commit_line(
     // Labels get up to two thirds of what's left, and the subject the rest.
     // A commit with six branches on it says `+4` rather than losing its
     // subject.
-    let labels = compact_labels(&commit.refs);
+    let labels = compact_labels(&commit.refs, is_jj);
     let budget = room * 2 / 3;
     let mut spent = 0;
     for (i, label) in labels.iter().enumerate() {
@@ -959,7 +984,7 @@ fn commit_line(
 /// the local one of the same name is dropped: in sync is the usual case, and
 /// the one worth seeing is a remote branch somewhere else in the list. The
 /// diff pane lists every label, unabridged.
-fn compact_labels(refs: &[RefLabel]) -> Vec<RefLabel> {
+fn compact_labels(refs: &[RefLabel], is_jj: bool) -> Vec<RefLabel> {
     let head_branch = refs.iter().any(|r| r.kind == RefKind::Head)
         && refs.iter().any(|r| r.kind == RefKind::Local);
     let locals: Vec<&str> = refs
@@ -980,12 +1005,15 @@ fn compact_labels(refs: &[RefLabel]) -> Vec<RefLabel> {
                 });
             }
             RefKind::Remote
-                if r.name
-                    .split_once('/')
-                    .is_some_and(|(_, branch)| locals.contains(&branch))
-                    || r.name
+                if if is_jj {
+                    r.name
                         .split_once('@')
-                        .is_some_and(|(branch, _)| locals.contains(&branch)) => {}
+                        .is_some_and(|(branch, _)| locals.contains(&branch))
+                } else {
+                    r.name
+                        .split_once('/')
+                        .is_some_and(|(_, branch)| locals.contains(&branch))
+                } => {}
             _ => out.push(r.clone()),
         }
     }
@@ -1381,7 +1409,11 @@ fn prefix_lines(view: &HistoryView, changes: &Changes, now: i64) -> Vec<Line<'st
                 ];
                 if h.parents.len() > 1 {
                     spans.push(Span::styled(
-                        "  ·  diff against the first",
+                        if view.vcs.is_jj() {
+                            "  ·  diff against merged parents"
+                        } else {
+                            "  ·  diff against the first"
+                        },
                         Style::default().fg(DIM),
                     ));
                 }
@@ -1680,7 +1712,7 @@ mod tests {
             label("origin/feature", RefKind::Remote),
         ];
         assert_eq!(
-            compact_labels(&refs),
+            compact_labels(&refs, false),
             vec![
                 label("develop", RefKind::Head),
                 label("1.1.1", RefKind::Tag),
@@ -1689,7 +1721,14 @@ mod tests {
         );
         // Detached, HEAD has no branch to fold into and keeps its own label.
         let detached = vec![label("HEAD", RefKind::Head), label("1.0", RefKind::Tag)];
-        assert_eq!(compact_labels(&detached), detached);
+        assert_eq!(compact_labels(&detached, false), detached);
+
+        // Git remote refs containing `@` must not be dropped by jj compaction.
+        let git_at = vec![
+            label("main", RefKind::Local),
+            label("main@backup", RefKind::Remote),
+        ];
+        assert_eq!(compact_labels(&git_at, false), git_at);
     }
 
     fn texts(rows: &[Line]) -> Vec<String> {
@@ -1777,7 +1816,7 @@ mod tests {
             label("v1.0.0", RefKind::Tag),
         ];
         assert_eq!(
-            compact_labels(&refs),
+            compact_labels(&refs, true),
             vec![
                 label("main", RefKind::Head),
                 label("feat@origin", RefKind::Remote),

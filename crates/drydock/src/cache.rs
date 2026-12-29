@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use crate::model::RepoStatus;
@@ -23,8 +24,6 @@ pub struct Cache {
     pub version: u32,
     pub saved_at: i64,
     pub repos: Vec<RepoStatus>,
-    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
-    pub jj_fetched: HashMap<PathBuf, i64>,
 }
 
 impl Default for Cache {
@@ -33,14 +32,33 @@ impl Default for Cache {
             version: CACHE_VERSION,
             saved_at: 0,
             repos: Vec::new(),
-            jj_fetched: HashMap::new(),
         }
     }
 }
 
-fn jj_fetched_store() -> &'static Mutex<HashMap<PathBuf, i64>> {
-    static STORE: OnceLock<Mutex<HashMap<PathBuf, i64>>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+struct JjFetchedState {
+    loaded: bool,
+    map: HashMap<PathBuf, i64>,
+}
+
+fn jj_fetched_store() -> &'static Mutex<JjFetchedState> {
+    static STORE: OnceLock<Mutex<JjFetchedState>> = OnceLock::new();
+    STORE.get_or_init(|| {
+        Mutex::new(JjFetchedState {
+            loaded: false,
+            map: HashMap::new(),
+        })
+    })
+}
+
+fn jj_fetched_io_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn next_tmp_seq() -> u64 {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 fn load_cache_from(path: &Path) -> Option<Cache> {
@@ -63,14 +81,46 @@ fn save_cache_to(path: &Path, cache: &Cache) -> Result<()> {
         std::fs::create_dir_all(dir).with_context(|| format!("Creating {}", dir.display()))?;
     }
     let body = serde_json::to_string(cache).context("Serializing cache")?;
-    // Write via a temp file so an interrupted save can't leave a truncated
-    // cache behind.
-    let tmp = path.with_extension("json.tmp");
+    let tmp = path.with_extension(format!(
+        "json.{}.{}.tmp",
+        std::process::id(),
+        next_tmp_seq()
+    ));
     std::fs::write(&tmp, body).with_context(|| format!("Writing {}", tmp.display()))?;
     std::fs::rename(&tmp, path).with_context(|| format!("Replacing {}", path.display()))?;
     Ok(())
 }
 
+fn load_jj_fetched_from(path: &Path) -> HashMap<PathBuf, i64> {
+    let Ok(body) = std::fs::read_to_string(path) else {
+        return HashMap::new();
+    };
+    serde_json::from_str::<HashMap<PathBuf, i64>>(&body).unwrap_or_default()
+}
+
+fn record_jj_fetched_at(path: &Path, repo_id: PathBuf, at: i64) -> Result<()> {
+    let _guard = jj_fetched_io_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut map = load_jj_fetched_from(path);
+    map.entry(repo_id)
+        .and_modify(|prev| *prev = (*prev).max(at))
+        .or_insert(at);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).with_context(|| format!("Creating {}", dir.display()))?;
+    }
+    let body = serde_json::to_string(&map).context("Serializing jj fetch timestamps")?;
+    let tmp = path.with_extension(format!(
+        "json.{}.{}.tmp",
+        std::process::id(),
+        next_tmp_seq()
+    ));
+    std::fs::write(&tmp, body).with_context(|| format!("Writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("Replacing {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(not(test))]
 fn merge_fetched(dst: &mut HashMap<PathBuf, i64>, src: &HashMap<PathBuf, i64>) {
     for (repo_id, &at) in src {
         dst.entry(repo_id.clone())
@@ -79,38 +129,42 @@ fn merge_fetched(dst: &mut HashMap<PathBuf, i64>, src: &HashMap<PathBuf, i64>) {
     }
 }
 
-/// Return the newest recorded drydock fetch timestamp for a canonical jj repo.
+/// Return the newest recorded fetch timestamp for a canonical jj repo.
+///
+/// Loads `jj-fetched.json` once per process so fleet sweeps do O(1) lookups
+/// instead of re-reading the cache file for every repo.
 pub fn jj_fetched_at(repo_id: &Path) -> Option<i64> {
-    let mem = jj_fetched_store()
-        .lock()
-        .ok()
-        .and_then(|m| m.get(repo_id).copied());
+    let mut state = jj_fetched_store().lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(not(test))]
-    let disk = paths::cache_file()
-        .ok()
-        .and_then(|p| load_cache_from(&p))
-        .and_then(|c| c.jj_fetched.get(repo_id).copied());
+    if !state.loaded {
+        if let Ok(path) = paths::jj_fetched_file() {
+            let disk = load_jj_fetched_from(&path);
+            merge_fetched(&mut state.map, &disk);
+        }
+        state.loaded = true;
+    }
     #[cfg(test)]
-    let disk = None;
-    [mem, disk].into_iter().flatten().max()
+    {
+        state.loaded = true;
+    }
+    state.map.get(repo_id).copied()
 }
 
-/// Record a successful drydock-initiated fetch for a canonical jj repo.
+/// Record a successful fetch timestamp for a canonical jj repo.
 pub fn record_jj_fetched(repo_id: PathBuf, at: i64) {
-    if let Ok(mut map) = jj_fetched_store().lock() {
-        map.entry(repo_id.clone())
+    {
+        let mut state = jj_fetched_store().lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .map
+            .entry(repo_id.clone())
             .and_modify(|prev| *prev = (*prev).max(at))
             .or_insert(at);
     }
     #[cfg(not(test))]
-    if let Ok(path) = paths::cache_file() {
-        let mut cache = load_cache_from(&path).unwrap_or_default();
-        cache
-            .jj_fetched
-            .entry(repo_id)
-            .and_modify(|prev| *prev = (*prev).max(at))
-            .or_insert(at);
-        let _ = save_cache_to(&path, &cache);
+    if let Ok(path) = paths::jj_fetched_file() {
+        if let Err(err) = record_jj_fetched_at(&path, repo_id, at) {
+            tracing::debug!(error = %format!("{err:#}"), "could not persist jj fetch timestamp");
+        }
     }
 }
 
@@ -122,11 +176,6 @@ pub fn load() -> HashMap<PathBuf, RepoStatus> {
     let Some(cache) = load_cache_from(&path) else {
         return HashMap::new();
     };
-    if !cache.jj_fetched.is_empty() {
-        if let Ok(mut map) = jj_fetched_store().lock() {
-            merge_fetched(&mut map, &cache.jj_fetched);
-        }
-    }
     cache
         .repos
         .into_iter()
@@ -157,27 +206,15 @@ pub(crate) fn filter_compatible(
 
 pub fn save(repos: &[RepoStatus]) -> Result<()> {
     let path = paths::cache_file()?;
-    let mut jj_fetched = HashMap::new();
-    #[cfg(not(test))]
-    if let Some(existing) = load_cache_from(&path) {
-        merge_fetched(&mut jj_fetched, &existing.jj_fetched);
-    }
-    if let Ok(mem) = jj_fetched_store().lock() {
-        merge_fetched(&mut jj_fetched, &mem);
-    }
     let cache = Cache {
         version: CACHE_VERSION,
         saved_at: crate::git::now_unix(),
         repos: repos.to_vec(),
-        jj_fetched,
     };
     save_cache_to(&path, &cache)
 }
 
 pub fn clear() -> Result<()> {
-    if let Ok(mut map) = jj_fetched_store().lock() {
-        map.clear();
-    }
     let path = paths::cache_file()?;
     if path.exists() {
         std::fs::remove_file(&path).with_context(|| format!("Removing {}", path.display()))?;
@@ -208,30 +245,34 @@ mod tests {
     }
 
     #[test]
-    fn jj_fetched_omitted_when_empty_round_trips_and_merges_monotonically() {
+    fn state_json_omits_jj_fetched_and_sidecar_handles_concurrent_writes() {
         let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("state.json");
-
-        let empty = Cache::default();
-        save_cache_to(&path, &empty).unwrap();
-        let raw = std::fs::read_to_string(&path).unwrap();
+        let state_path = dir.path().join("state.json");
+        save_cache_to(&state_path, &Cache::default()).unwrap();
+        let raw = std::fs::read_to_string(&state_path).unwrap();
         assert!(!raw.contains("jj_fetched"), "{raw}");
 
-        let repo_id = PathBuf::from("/p/g/jj/.jj/repo");
-        let mut first = Cache::default();
-        first.jj_fetched.insert(repo_id.clone(), 100);
-        save_cache_to(&path, &first).unwrap();
-        let loaded = load_cache_from(&path).unwrap();
-        assert_eq!(loaded.jj_fetched.get(&repo_id), Some(&100));
+        let sidecar = dir.path().join("jj-fetched.json");
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let sidecar = sidecar.clone();
+                std::thread::spawn(move || {
+                    let repo_id = PathBuf::from(format!("/p/g/jj-{i}/.jj/repo"));
+                    record_jj_fetched_at(&sidecar, repo_id.clone(), 100 + i).unwrap();
+                    // Older timestamp must not regress the stored value.
+                    record_jj_fetched_at(&sidecar, repo_id, 50).unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
 
-        let mut older = HashMap::new();
-        older.insert(repo_id.clone(), 50);
-        let mut newer = HashMap::new();
-        newer.insert(repo_id.clone(), 250);
-        let mut merged = loaded.jj_fetched;
-        merge_fetched(&mut merged, &older);
-        assert_eq!(merged.get(&repo_id), Some(&100));
-        merge_fetched(&mut merged, &newer);
-        assert_eq!(merged.get(&repo_id), Some(&250));
+        let loaded = load_jj_fetched_from(&sidecar);
+        assert_eq!(loaded.len(), 8, "{loaded:?}");
+        for i in 0..8 {
+            let repo_id = PathBuf::from(format!("/p/g/jj-{i}/.jj/repo"));
+            assert_eq!(loaded.get(&repo_id), Some(&(100 + i)));
+        }
     }
 }

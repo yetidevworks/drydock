@@ -86,6 +86,13 @@ pub fn cache_file() -> Result<PathBuf> {
     Ok(cache_dir()?.join(cache_file_name(CACHE_SUFFIX.get().map(String::as_str))))
 }
 
+/// Separate small file for recorded `jj git fetch` timestamps so concurrent
+/// fetches never race with `state.json` and `scan --no-cache` keeps them.
+#[cfg(not(test))]
+pub fn jj_fetched_file() -> Result<PathBuf> {
+    Ok(cache_dir()?.join("jj-fetched.json"))
+}
+
 fn cache_file_name(suffix: Option<&str>) -> String {
     match suffix {
         Some(suffix) => format!("state-{suffix}.json"),

@@ -106,10 +106,11 @@ pub async fn load_log(
     vcs: crate::model::VcsKind,
     upstream: Option<&str>,
     behind_revset: &str,
+    snapshot_mode: crate::config::JjSnapshotMode,
     scope: Scope,
 ) -> Result<Log> {
     if vcs.is_jj() {
-        return crate::jj::load_log(root, behind_revset, scope).await;
+        return crate::jj::load_log(root, behind_revset, snapshot_mode, scope).await;
     }
     let format = format!("--format={START}%H{FS}%h{FS}%an{FS}%at{FS}%P{FS}%D{FS}%s");
     let limit = format!("-n{}", LOG_LIMIT + 1);

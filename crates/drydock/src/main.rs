@@ -514,6 +514,96 @@ async fn cmd_scan(fast: bool, no_cache: bool, fetch: bool, roots: &[String]) -> 
 /// added or removed, and the only place that change shows is the family's
 /// list. A path that has already gone is fine: its cached rows are dropped,
 /// and whatever repo they were worktrees of is refreshed in their place.
+/// Resolve the combined worktree/workspace family for a checkout, unioning
+/// git worktrees and jj workspaces around their shared canonical origin.
+///
+/// For pure git checkouts, preserves the strict `has no readable .git` error.
+async fn resolve_combined_family(
+    root: &Path,
+    vcs: model::VcsKind,
+    jj_enabled: bool,
+) -> Result<git::Family> {
+    if !vcs.is_jj() {
+        let mut fam = git::worktree_family(root)
+            .ok_or_else(|| anyhow!("{} has no readable .git", paths::contract(root)))?;
+        if jj_enabled && fam.origin.join(".jj").exists() {
+            if let Some(jj_fam) = jj::workspace_family(&fam.origin).await {
+                for member in jj_fam.members {
+                    if !fam.members.contains(&member) {
+                        fam.members.push(member);
+                    }
+                }
+            }
+        }
+        return Ok(fam);
+    }
+
+    let origin = jj::workspace_origin(root)
+        .unwrap_or_else(|| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
+    let mut members: Vec<PathBuf> = match jj::workspace_family(root).await {
+        Some(fam) => fam.members,
+        None => {
+            let mut fallback = Vec::new();
+            let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            if origin.exists() {
+                fallback.push(origin.clone());
+            }
+            if canonical_root != origin && canonical_root.exists() {
+                fallback.push(canonical_root);
+            }
+            fallback
+        }
+    };
+    if origin.join(".git").exists() {
+        if let Some(git_fam) = git::worktree_family(&origin) {
+            for member in git_fam.members {
+                if !members.contains(&member) {
+                    members.push(member);
+                }
+            }
+        }
+    }
+    members.retain(|p| *p != origin);
+    members.sort();
+    members.dedup();
+    let mut all = Vec::with_capacity(members.len() + 1);
+    if origin.exists() {
+        all.push(origin.clone());
+    }
+    all.extend(members);
+    Ok(git::Family {
+        origin,
+        members: all,
+    })
+}
+
+/// Whether a cached sibling row is genuinely gone from disk or detached from
+/// its former origin (so live siblings omitted by a partial list are kept).
+fn is_sibling_gone(status: &RepoStatus, origin: &Path) -> bool {
+    if !status.root.exists() {
+        return true;
+    }
+    if status.vcs.is_jj() {
+        if !status.root.join(".jj").exists() {
+            return true;
+        }
+        let origin_repo_id = jj::resolve_repo_dir(origin).ok();
+        let member_repo_id = jj::resolve_repo_dir(&status.root).ok();
+        if let (Some(o), Some(m)) = (origin_repo_id, member_repo_id) {
+            return o != m;
+        }
+        false
+    } else {
+        if !status.root.join(".git").exists() {
+            return true;
+        }
+        match git::worktree_family(&status.root) {
+            Some(fam) => fam.origin != origin,
+            None => false,
+        }
+    }
+}
+
 async fn cmd_scan_one(
     path: &str,
     fast: bool,
@@ -533,28 +623,7 @@ async fn cmd_scan_one(
     if target.exists() {
         let (root, vcs) = find_repo_root(&target, cfg.jj.enabled)
             .ok_or_else(|| anyhow!("{}", missing_repo_message(&target, cfg.jj.enabled)))?;
-        let family = if vcs.is_jj() {
-            let mut fam = jj::workspace_family(&root).unwrap_or_else(|| git::Family {
-                origin: root.clone(),
-                members: vec![root.clone()],
-            });
-            if root.join(".git").exists() {
-                if let Some(git_fam) = git::worktree_family(&root) {
-                    for member in git_fam.members {
-                        if !fam.members.contains(&member) {
-                            fam.members.push(member);
-                        }
-                    }
-                }
-            }
-            fam
-        } else {
-            git::worktree_family(&root).unwrap_or_else(|| git::Family {
-                origin: root.clone(),
-                members: vec![root],
-            })
-        };
-        families.push(family);
+        families.push(resolve_combined_family(&root, vcs, cfg.jj.enabled).await?);
     } else {
         let gone: Vec<PathBuf> = cache
             .keys()
@@ -569,14 +638,20 @@ async fn cmd_scan_one(
         }
         for root in gone {
             let status = cache.remove(&root).expect("listed from the cache");
-            let family = if status.vcs.is_jj() {
-                status.worktree_of().and_then(jj::workspace_family)
-            } else {
-                status.worktree_of().and_then(git::worktree_family)
-            };
-            if let Some(family) = family {
-                if !families.contains(&family) {
-                    families.push(family);
+            if let Some(origin) = status.worktree_of() {
+                if origin.exists() {
+                    let origin_vcs = if cfg.jj.enabled && origin.join(".jj").exists() {
+                        model::VcsKind::Jj
+                    } else {
+                        model::VcsKind::Git
+                    };
+                    if let Ok(family) =
+                        resolve_combined_family(origin, origin_vcs, cfg.jj.enabled).await
+                    {
+                        if !families.contains(&family) {
+                            families.push(family);
+                        }
+                    }
                 }
             }
             dropped.push(status);
@@ -587,6 +662,9 @@ async fn cmd_scan_one(
     let mut unlisted: Vec<PathBuf> = Vec::new();
     for family in &families {
         for member in &family.members {
+            if wanted.iter().any(|d| d.root == *member) {
+                continue;
+            }
             match discover::admit(&cfg, member) {
                 Some(d) => wanted.push(d),
                 None => unlisted.push(member.clone()),
@@ -596,7 +674,8 @@ async fn cmd_scan_one(
 
     // Take every cached row for these families out. A member that's still
     // listed keeps its row as the probe's previous answer, which is what lets
-    // an unchanged working tree skip its scan; one that's gone is reported.
+    // an unchanged working tree skip its scan; only a row genuinely gone from
+    // disk or detached from its origin is reported as dropped.
     let mut previous: std::collections::HashMap<PathBuf, RepoStatus> = Default::default();
     let stale: Vec<PathBuf> = cache
         .values()
@@ -615,8 +694,19 @@ async fn cmd_scan_one(
             if !no_cache {
                 previous.insert(root, status);
             }
-        } else if !families.iter().any(|f| f.members.contains(&root)) {
-            dropped.push(status);
+        } else if let Some(fam) = families.iter().find(|f| {
+            f.members.contains(&status.root)
+                || status.root == f.origin
+                || status.worktree_of() == Some(f.origin.as_path())
+        }) {
+            if is_sibling_gone(&status, &fam.origin) {
+                dropped.push(status);
+            } else {
+                // Keep live siblings omitted by a partial or single-backend list.
+                cache.insert(root, status);
+            }
+        } else {
+            cache.insert(root, status);
         }
     }
 
@@ -694,8 +784,8 @@ async fn cmd_scan_one(
             );
         }
         if report.skipped_jj > 0 {
-            println!(
-                "Skipped {} (set [jj] fetch_fleet = true to include).",
+            eprintln!(
+                "drydock: skipped {} (set [jj] fetch_fleet = true to include)",
                 count_of("jj repo", report.skipped_jj)
             );
         }

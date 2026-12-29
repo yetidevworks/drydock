@@ -58,6 +58,7 @@ pub struct Config {
     pub remote: RemoteConfig,
     pub visibility: VisibilityConfig,
     pub release: ReleaseConfig,
+    #[serde(default, skip_serializing_if = "JjConfig::is_default")]
     pub jj: JjConfig,
     pub ui: UiConfig,
     pub keys: KeysConfig,
@@ -251,7 +252,7 @@ pub enum JjSnapshotMode {
     Off,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct JjConfig {
     /// Enable native Jujutsu (jj) repository detection and probing. Off by
@@ -263,6 +264,12 @@ pub struct JjConfig {
     pub fetch_fleet: bool,
     /// Target revset for the BEHIND column.
     pub behind_revset: String,
+}
+
+impl JjConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 impl Default for JjConfig {
@@ -716,6 +723,22 @@ mod tests {
         );
         let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
         assert_eq!(back.ui.jj_client_command, cfg.ui.jj_client_command);
+    }
+
+    #[test]
+    fn default_jj_section_is_omitted_from_serialized_config() {
+        let body = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!body.contains("[jj]"), "{body}");
+        assert!(!body.contains("behind_revset"), "{body}");
+
+        let mut enabled = Config::default();
+        enabled.jj.enabled = true;
+        enabled.jj.behind_revset = "main@origin".into();
+        let encoded = toml::to_string_pretty(&enabled).unwrap();
+        assert!(encoded.contains("[jj]"), "{encoded}");
+        let back: Config = toml::from_str(&encoded).unwrap();
+        assert!(back.jj.enabled);
+        assert_eq!(back.jj.behind_revset, "main@origin");
     }
 
     #[test]

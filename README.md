@@ -357,7 +357,7 @@ It only adds repos a full `drydock scan` would also find, so a path outside your
 
 Native [Jujutsu](https://github.com/jj-vcs/jj) support is opt-in and off by default (`[jj] enabled = false`). While disabled, non-colocated `.jj` repos are ignored, colocated repos (`.jj` + `.git`) are probed via `git` as usual, and zero `jj` subprocesses are spawned.
 
-When enabled (requires `jj >= 0.41.0`), both colocated and non-colocated repos are read exclusively through `jj` — drydock never falls back to `git` if `jj` is missing, too old, or fails on a repo.
+When enabled (requires `jj >= 0.44.0`), both colocated and non-colocated repos are read exclusively through `jj` — drydock never falls back to `git` if `jj` is missing, too old, or fails on a repo.
 
 **Snapshots (`[jj] snapshot`)**
 
@@ -368,7 +368,7 @@ When enabled (requires `jj >= 0.41.0`), both colocated and non-colocated repos a
 **Columns & attention states**
 
 - `BRANCH` shows `@`'s change ID with nearby bookmarks; detached HEAD is normal in `jj` and is not flagged.
-- `AHEAD` reports unpushed non-empty commits reachable from visible heads (excluding `@`).
+- `AHEAD` reports unpushed non-empty commits reachable from visible heads (excluding working copies via `working_copies()`).
 - `BEHIND` compares `@` against `[jj] behind_revset` (`"trunk()"` by default), showing `?` when the target is not identifiable.
 - `conflict`, `divergent`, and `stale wc` attention states are tracked separately from working-tree file counts so they surface in the table, `--conflicted` / `c`, and detail views without skewing file counts.
 
@@ -382,12 +382,12 @@ The history view renders `jj`'s Unicode graph (`@`, `○`, `◆`, `×`, `~`), co
 
 **Fetching & freshness**
 
-Single-repo `f` runs `jj git fetch --all-remotes`, reports a summary (bookmarks updated, commits abandoned/rebased, new conflicts, working copy updated) in the status line, and refreshes all sibling workspaces. Bulk and scheduled fetches (`F`, `ctrl-f`, `--fetch`, `remote.fetch`) skip `jj` repos unless `[jj] fetch_fleet = true`, deduplicating fetches per canonical `.jj/repo` and reporting skipped counts.
+Single-repo `f` runs `jj git fetch --all-remotes`, reports a summary (bookmarks updated, commits abandoned/rebased, new conflicts, working copy updated) in the status line, and refreshes all sibling workspaces. Note that `jj git fetch` creates a recorded snapshot (and may sign if configured) regardless of `[jj] snapshot`. Bulk and scheduled fetches (`F`, `ctrl-f`, `--fetch`, `remote.fetch`) skip `jj` repos unless `[jj] fetch_fleet = true`, deduplicating fetches per canonical `.jj/repo` and reporting skipped counts.
 
 **Differences from Git worth knowing**
 
 - Tag timestamps reflect the tagged commit's timestamp (`commit date` in detail views) rather than Git's tagger date.
-- `FETCHED` is a lower bound (`max` of `FETCH_HEAD`, `jj op log` fetch ops, and drydock's own recorded fetch timestamp), because a manual no-op `jj git fetch` leaves no trace.
+- `FETCHED` is a lower bound (`max` of `FETCH_HEAD`, the latest 200 `jj op log` entries, and drydock's own persisted `jj-fetched.json` timestamps), because a manual no-op `jj git fetch` leaves no trace. Observed op-log fetch timestamps are persisted so they survive beyond the 200-operation window.
 - Release holds (`h` / `drydock hold`) pin to `@-` (or sorted parent commit IDs for a merge `@`), so editing `@` keeps the hold active while `jj new` or rewriting `@-` lifts it.
 
 ### Visibility
@@ -555,7 +555,7 @@ enabled = false               # see "Visibility"; requires `gh`
 interval = "24h"
 
 [jj]
-enabled = false              # see "Jujutsu (jj)"; requires `jj >= 0.41.0`
+enabled = false              # see "Jujutsu (jj)"; requires `jj >= 0.44.0`
 snapshot = "unrecorded"      # unrecorded | record | off
 fetch_fleet = false          # opt-in for bulk/scheduled fetch (F, ctrl-f, --fetch)
 behind_revset = "trunk()"    # target revset for the BEHIND column
@@ -644,7 +644,7 @@ reachable tag.
 ## Development
 
 ```sh
-make check        # fmt, clippy with -D warnings, and tests (requires jj >= 0.41.0)
+make check        # fmt, clippy with -D warnings, and tests (requires jj >= 0.44.0)
 cargo test
 cargo test -- --ignored    # plus the slow watcher-startup regression test
 ```

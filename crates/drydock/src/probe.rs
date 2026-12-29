@@ -335,7 +335,7 @@ fn visibility_fallback(
 /// about the remote URL, not something that costs a network call to know, so
 /// there's no reason to gate them behind the same flag that gates actual
 /// provider calls.
-async fn fill_visibility(
+pub(crate) async fn fill_visibility(
     status: &mut RepoStatus,
     cfg: &Config,
     cached: Option<&RepoStatus>,

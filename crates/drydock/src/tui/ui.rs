@@ -939,6 +939,16 @@ pub(super) fn key_hints(app: &App) -> Vec<(String, &'static str)> {
         Mode::History => join(
             if shift {
                 &[("J/K", "scroll diff"), ("W", "wrap long lines")]
+            } else if app.history.as_ref().is_some_and(|h| h.is_jj()) {
+                &[
+                    ("space", "close"),
+                    ("j/k", "commit"),
+                    ("J/K", "scroll"),
+                    ("^d/^u", "half page"),
+                    ("n/p", "next/prev file"),
+                    ("W", "wrap"),
+                    ("a", "all revisions"),
+                ]
             } else {
                 &[
                     ("space", "close"),

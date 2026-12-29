@@ -663,7 +663,7 @@ fn is_linked_worktree(git_dir: &Path) -> bool {
 /// through the `commondir` pointer. Reading config from the worktree's own
 /// directory finds nothing at all, which is why every linked worktree used to
 /// report "no remote configured" no matter what its remote was.
-fn common_git_dir(git_dir: &Path) -> PathBuf {
+pub(crate) fn common_git_dir(git_dir: &Path) -> PathBuf {
     let Ok(body) = std::fs::read_to_string(git_dir.join("commondir")) else {
         return git_dir.to_path_buf();
     };

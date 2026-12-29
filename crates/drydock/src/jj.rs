@@ -21,9 +21,10 @@ use crate::model::{
 /// Cap on how long any single `jj` invocation may take.
 const JJ_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Minimum `jj` version supporting `--no-integrate-operation` (0.41.0),
+/// Minimum `jj` version supporting `WorkspaceRef.root()` returning `FsPath`
+/// with `.absolute()` (0.44.0), `--no-integrate-operation` (0.41.0),
 /// `remote_tags()` (0.38.0), and `divergent()` (0.38.0).
-const MIN_JJ_VERSION: (u32, u32, u32) = (0, 41, 0);
+const MIN_JJ_VERSION: (u32, u32, u32) = (0, 44, 0);
 
 const ROOT_SHORT_ID: &str = "000000000000";
 
@@ -41,19 +42,35 @@ const HEAD_TEMPLATE: &str = concat!(
 );
 
 const WORK_TEMPLATE: &str = concat!(
-    r#"if(self.contained_in("::(remote_bookmarks() | tags() | remote_tags())"), "PUSHED", "LOCAL") "#,
+    r#"if(self.contained_in("::(remote_bookmarks() | remote_tags())"), "PUSHED", "LOCAL") "#,
     r#"++ "\x1e" ++ "#,
     r#"diff.files().map(|e| e.status_char() ++ "\x1f" ++ e.path().display() ++ "\x1e").join("")"#,
 );
 
-/// Commits reachable from visible heads that no remote bookmark or tag covers.
+/// Published refs predicate for unpushed-commit accounting.
 ///
-/// Includes `tags()` alongside `remote_tags()` because Git uses a flat
-/// `refs/tags/*` namespace: tags fetched via `git clone`/`git fetch` or
-/// imported by `jj git init --colocate` appear only in `tags()` (`@git`) and
-/// never in `remote_tags()`. Each workspace excludes its own `@` commit id.
-const SHARED_UNPUSHED_REVSET: &str =
-    "((remote_bookmarks() | tags() | remote_tags())..visible_heads()) ~ empty()";
+/// Colocated repos import Git's flat `refs/tags/*` namespace under `@git`, so
+/// tags fetched via `git` or imported by `jj git init --colocate` appear as
+/// `remote_tags(remote=exact:"git")`. Non-colocated repos only count real
+/// remote bookmarks and remote tags so purely local `jj tag set` never hides
+/// unpushed work.
+fn published_revset(is_colocated: bool) -> &'static str {
+    if is_colocated {
+        r#"remote_bookmarks() | remote_tags() | remote_tags(remote=exact:"git")"#
+    } else {
+        "remote_bookmarks() | remote_tags()"
+    }
+}
+
+/// Commits reachable from visible heads that no published ref covers,
+/// excluding all workspace working copies (`working_copies()`) and empty
+/// commits so another workspace's WIP `@` never marks a clean workspace ahead.
+fn shared_unpushed_revset(is_colocated: bool) -> String {
+    format!(
+        "(({})..visible_heads()) ~ working_copies() ~ empty()",
+        published_revset(is_colocated)
+    )
+}
 
 /// Actionable mutable commits: excludes immutable history (such as historical
 /// divergence merged into `trunk()` or stranded on untracked remote branches)
@@ -70,27 +87,74 @@ struct TestJjEnv {
 }
 
 #[cfg(test)]
-tokio::task_local! {
-    static TEST_JJ_ENV: TestJjEnv;
+fn test_env_registry() -> &'static std::sync::Mutex<Vec<(PathBuf, TestJjEnv)>> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<Vec<(PathBuf, TestJjEnv)>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(Vec::new()))
 }
 
 #[cfg(test)]
-tokio::task_local! {
-    static SHARED_PROBE_COUNT: std::sync::Arc<std::sync::atomic::AtomicUsize>;
+fn lookup_test_env(root: &Path) -> Option<TestJjEnv> {
+    let canon = root.canonicalize().ok();
+    let reg = test_env_registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    reg.iter()
+        .rev()
+        .find(|(prefix, _)| {
+            root.starts_with(prefix) || canon.as_deref().is_some_and(|c| c.starts_with(prefix))
+        })
+        .map(|(_, env)| env.clone())
+}
+
+#[cfg(test)]
+fn shared_probe_counts() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, usize>> {
+    static COUNTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>,
+    > = std::sync::OnceLock::new();
+    COUNTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+fn reset_shared_probe_count(repo_id: &Path) {
+    let mut map = shared_probe_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.remove(repo_id);
+}
+
+#[cfg(test)]
+fn get_shared_probe_count(repo_id: &Path) -> usize {
+    let map = shared_probe_counts()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    map.get(repo_id).copied().unwrap_or(0)
+}
+
+#[cfg(test)]
+fn apply_test_env(cmd: &mut Command, root: &Path) {
+    if let Some(env) = lookup_test_env(root) {
+        cmd.env("HOME", &env.home)
+            .env("XDG_CONFIG_HOME", &env.xdg_config_home)
+            .env("JJ_CONFIG", &env.jj_config);
+    }
 }
 
 /// Build a `jj` command with standard non-interactive flags.
 ///
 /// User jj config is intentionally preserved so custom `revset-aliases."trunk()"`
 /// definitions continue to work, while disabling settings that break machine
-/// parsing or trigger unexpected working-copy updates (`ui.log-word-wrap`,
-/// `snapshot.auto-update-stale`, and `templates.log_node` which otherwise
-/// evaluates `immutable()` even under `--no-graph`).
+/// parsing, silence diagnostic stderr (`ui.quiet`), or trigger unexpected
+/// working-copy updates (`ui.log-word-wrap`, `snapshot.auto-update-stale`, and
+/// `templates.log_node` which otherwise evaluates `immutable()` even under
+/// `--no-graph`).
 fn jj_command_with_node(root: &Path, args: &[&str], log_node: Option<&str>) -> Command {
     let mut cmd = Command::new("jj");
     cmd.current_dir(root).args([
         "--no-pager",
         "--color=never",
+        "--config",
+        "ui.quiet=false",
         "--config",
         "ui.log-word-wrap=false",
         "--config",
@@ -105,11 +169,7 @@ fn jj_command_with_node(root: &Path, args: &[&str], log_node: Option<&str>) -> C
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     #[cfg(test)]
-    let _ = TEST_JJ_ENV.try_with(|env| {
-        cmd.env("HOME", &env.home)
-            .env("XDG_CONFIG_HOME", &env.xdg_config_home)
-            .env("JJ_CONFIG", &env.jj_config);
-    });
+    apply_test_env(&mut cmd, root);
     cmd
 }
 
@@ -334,63 +394,38 @@ pub(crate) fn current_op_heads(root: &Path) -> Vec<String> {
 
 /// Discover a jj repository's workspace family (origin + all sibling workspaces
 /// on disk sharing the same canonical `.jj/repo`).
-pub fn workspace_family(root: &Path) -> Option<git::Family> {
+///
+/// Uses the async timed `jj` runner and returns `None` on any failure so
+/// callers never infer sibling removals from an incomplete fallback list.
+pub async fn workspace_family(root: &Path) -> Option<git::Family> {
     let _repo_dir = resolve_repo_dir(root).ok()?;
+    ensure_available().await.ok()?;
     let origin = workspace_origin(root)
         .unwrap_or_else(|| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
 
-    let mut cmd = std::process::Command::new("jj");
-    cmd.current_dir(root)
-        .args([
-            "--no-pager",
-            "--color=never",
-            "--config",
-            "ui.log-word-wrap=false",
-            "--config",
-            "snapshot.auto-update-stale=false",
-            "--config",
-            r#"templates.log_node="""#,
+    let stdout = run_jj(
+        root,
+        &[
             "--ignore-working-copy",
             "workspace",
             "list",
             "-T",
             r#"if(root, root.absolute() ++ "\x1e")"#,
-        ])
-        .env("LC_ALL", "C")
-        .stdin(std::process::Stdio::null());
-    #[cfg(test)]
-    let _ = TEST_JJ_ENV.try_with(|env| {
-        cmd.env("HOME", &env.home)
-            .env("XDG_CONFIG_HOME", &env.xdg_config_home)
-            .env("JJ_CONFIG", &env.jj_config);
-    });
+        ],
+    )
+    .await
+    .ok()?;
 
-    let mut members: Vec<PathBuf> = match cmd.output() {
-        Ok(out) if out.status.success() => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            stdout
-                .split('\x1e')
-                .filter(|s| !s.is_empty())
-                .filter_map(|s| {
-                    let p = PathBuf::from(s);
-                    p.join(".jj")
-                        .exists()
-                        .then(|| p.canonicalize().unwrap_or(p))
-                })
-                .collect()
-        }
-        _ => {
-            let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-            let mut fallback = vec![origin.clone()];
-            if canonical_root != origin && canonical_root.join(".jj").exists() {
-                fallback.push(canonical_root);
-            }
-            return Some(git::Family {
-                origin,
-                members: fallback,
-            });
-        }
-    };
+    let mut members: Vec<PathBuf> = stdout
+        .split('\x1e')
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| {
+            let p = PathBuf::from(s);
+            p.join(".jj")
+                .exists()
+                .then(|| p.canonicalize().unwrap_or(p))
+        })
+        .collect();
 
     members.retain(|p| *p != origin);
     members.sort();
@@ -438,7 +473,6 @@ pub fn work_key(root: &Path, snapshot_mode: JjSnapshotMode) -> WorkKey {
     let checkout = wc_dir.join("checkout");
     let tree_state = wc_dir.join("tree_state");
 
-    let dot_git = root.join(".git");
     let (
         git_head_mtime,
         git_head_size,
@@ -447,20 +481,24 @@ pub fn work_key(root: &Path, snapshot_mode: JjSnapshotMode) -> WorkKey {
         git_packed_refs_mtime,
         git_packed_refs_size,
         git_refs_mtime,
-    ) = if dot_git.exists() {
-        let head = dot_git.join("HEAD");
-        let index = dot_git.join("index");
-        let packed = dot_git.join("packed-refs");
-        let refs_mtime = newest_git_ref_mtime(&dot_git)
+    ) = if root.join(".git").exists() {
+        let git_dir = git::resolve_git_dir(root).ok();
+        let common_dir = git_dir.as_deref().map(git::common_git_dir);
+        let head = git_dir.as_ref().map(|d| d.join("HEAD"));
+        let index = git_dir.as_ref().map(|d| d.join("index"));
+        let packed = common_dir.as_ref().map(|d| d.join("packed-refs"));
+        let refs_mtime = common_dir
+            .as_deref()
+            .and_then(newest_git_ref_mtime)
             .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64);
         (
-            git::mtime_secs(&head),
-            git::file_size(&head),
-            git::mtime_secs(&index),
-            git::file_size(&index),
-            git::mtime_secs(&packed),
-            git::file_size(&packed),
+            head.as_deref().and_then(git::mtime_secs),
+            head.as_deref().and_then(git::file_size),
+            index.as_deref().and_then(git::mtime_secs),
+            index.as_deref().and_then(git::file_size),
+            packed.as_deref().and_then(git::mtime_secs),
+            packed.as_deref().and_then(git::file_size),
             refs_mtime,
         )
     } else {
@@ -786,6 +824,8 @@ pub async fn fetch(root: &Path, timeout: Duration) -> Result<JjFetchSummary> {
         .args([
             "--no-pager",
             "--color=never",
+            "--config",
+            "ui.quiet=false",
             "git",
             "fetch",
             "--all-remotes",
@@ -797,11 +837,7 @@ pub async fn fetch(root: &Path, timeout: Duration) -> Result<JjFetchSummary> {
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
     #[cfg(test)]
-    let _ = TEST_JJ_ENV.try_with(|env| {
-        cmd.env("HOME", &env.home)
-            .env("XDG_CONFIG_HOME", &env.xdg_config_home)
-            .env("JJ_CONFIG", &env.jj_config);
-    });
+    apply_test_env(&mut cmd, root);
 
     let output = tokio::time::timeout(timeout, cmd.output())
         .await
@@ -837,17 +873,62 @@ pub(crate) struct JjSharedRepo {
     pub(crate) newest_tag_orphaned: bool,
 }
 
+/// For colocated repos whose git refs are newer than the last jj op head,
+/// import them into a single uncommitted op and reuse `--at-op <id>` so
+/// AHEAD/BEHIND and history match `FETCH_HEAD` immediately.
+async fn resolve_colocated_view_op(
+    root: &Path,
+    repo_id: &Path,
+    git_dir: Option<&Path>,
+    snapshot_mode: JjSnapshotMode,
+) -> Result<Option<String>> {
+    let is_colocated = root.join(".git").exists();
+    let should_import_git = is_colocated
+        && snapshot_mode != JjSnapshotMode::Off
+        && git_dir.is_some_and(|g| colocated_git_refs_newer_than_op_heads(repo_id, g));
+    if !should_import_git {
+        return Ok(None);
+    }
+    let output = run_jj_output(
+        root,
+        &[
+            "--no-integrate-operation",
+            "--config",
+            "signing.behavior=drop",
+            "log",
+            "--no-graph",
+            "-r",
+            "@",
+            "-T",
+            r#""""#,
+        ],
+    )
+    .await?;
+    if output.status.success() {
+        Ok(parse_uncommitted_op_id(&output.stderr))
+    } else if is_stale_working_copy_error(&String::from_utf8_lossy(&output.stderr)) {
+        Ok(None)
+    } else {
+        Err(anyhow!("{}", format_jj_error(&output.stderr)))
+    }
+}
+
 /// Compute repo-wide state once for a canonical jj repository.
 pub(crate) async fn probe_shared_repo(
     representative_root: &Path,
     cfg: &Config,
 ) -> Result<JjSharedRepo> {
-    #[cfg(test)]
-    let _ = SHARED_PROBE_COUNT.try_with(|c| c.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
-
     ensure_available().await?;
 
     let repo_id = resolve_repo_dir(representative_root)?;
+    #[cfg(test)]
+    {
+        let mut map = shared_probe_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *map.entry(repo_id.clone()).or_insert(0) += 1;
+    }
+
     let is_colocated = representative_root.join(".git").exists();
     let git_dir = resolve_git_dir(&repo_id);
     let remote_url = git_dir
@@ -857,41 +938,13 @@ pub(crate) async fn probe_shared_repo(
         .as_ref()
         .and_then(|d| git::mtime_secs(&d.join("FETCH_HEAD")));
 
-    // For colocated repos whose git refs are newer than the last jj op head,
-    // import them into a single uncommitted op and reuse `--at-op <id>` for
-    // the remaining tier-1 queries so AHEAD/BEHIND match FETCH_HEAD immediately.
-    let should_import_git = is_colocated
-        && cfg.jj.snapshot != JjSnapshotMode::Off
-        && git_dir
-            .as_deref()
-            .is_some_and(|g| colocated_git_refs_newer_than_op_heads(&repo_id, g));
-
-    let view_op_id = if should_import_git {
-        let output = run_jj_output(
-            representative_root,
-            &[
-                "--no-integrate-operation",
-                "--config",
-                "signing.behavior=drop",
-                "log",
-                "--no-graph",
-                "-r",
-                "@",
-                "-T",
-                r#""""#,
-            ],
-        )
-        .await?;
-        if output.status.success() {
-            parse_uncommitted_op_id(&output.stderr)
-        } else if is_stale_working_copy_error(&String::from_utf8_lossy(&output.stderr)) {
-            None
-        } else {
-            return Err(anyhow!("{}", format_jj_error(&output.stderr)));
-        }
-    } else {
-        None
-    };
+    let view_op_id = resolve_colocated_view_op(
+        representative_root,
+        &repo_id,
+        git_dir.as_deref(),
+        cfg.jj.snapshot,
+    )
+    .await?;
 
     let view_flag: Vec<String> = match &view_op_id {
         Some(op) => vec!["--at-op".into(), op.clone()],
@@ -904,6 +957,8 @@ pub(crate) async fn probe_shared_repo(
     };
 
     let has_remote = remote_url.is_some();
+    let unpushed_revset = shared_unpushed_revset(is_colocated);
+    let unpushed_revset_escaped = escape_jj_string(&unpushed_revset);
     let tag_rev = tag_revset(&cfg.release.tag_pattern);
     let tag_pattern = cfg.release.tag_pattern.clone();
 
@@ -911,10 +966,10 @@ pub(crate) async fn probe_shared_repo(
         async {
             if has_remote {
                 let revset = format!(
-                    "({SHARED_UNPUSHED_REVSET}) | (({ACTIONABLE_MUTABLE_REVSET}) & (conflicts() | divergent()))"
+                    "({unpushed_revset}) | (({ACTIONABLE_MUTABLE_REVSET}) & (conflicts() | divergent()))"
                 );
                 let tpl = format!(
-                    r#"if(self.contained_in("{SHARED_UNPUSHED_REVSET}"), "U", "") ++ "\t" ++ if(conflict && self.contained_in("{ACTIONABLE_MUTABLE_REVSET}"), "C", "") ++ "\t" ++ if(divergent && self.contained_in("{ACTIONABLE_MUTABLE_REVSET}"), "D", "") ++ "\t" ++ change_id ++ "\t" ++ commit_id.short(12) ++ "\n""#
+                    r#"if(self.contained_in("{unpushed_revset_escaped}"), "U", "") ++ "\t" ++ if(conflict && self.contained_in("{ACTIONABLE_MUTABLE_REVSET}"), "C", "") ++ "\t" ++ if(divergent && self.contained_in("{ACTIONABLE_MUTABLE_REVSET}"), "D", "") ++ "\t" ++ change_id ++ "\t" ++ commit_id.short(12) ++ "\n""#
                 );
                 let args = with_view(&["log", "--no-graph", "-r", &revset, "-T", &tpl]);
                 let refs: Vec<&str> = args.iter().map(String::as_str).collect();
@@ -965,14 +1020,16 @@ pub(crate) async fn probe_shared_repo(
     );
 
     let op_fetch_at = op_log_raw.as_deref().and_then(parse_op_log_fetched_at);
-    let fetched_at = [
-        git_fetch_head_mtime,
-        op_fetch_at,
-        crate::cache::jj_fetched_at(&repo_id),
-    ]
-    .into_iter()
-    .flatten()
-    .max();
+    let cached_fetch_at = crate::cache::jj_fetched_at(&repo_id);
+    if let Some(at) = op_fetch_at {
+        if cached_fetch_at.map_or(true, |prev| at > prev) {
+            crate::cache::record_jj_fetched(repo_id.clone(), at);
+        }
+    }
+    let fetched_at = [git_fetch_head_mtime, op_fetch_at, cached_fetch_at]
+        .into_iter()
+        .flatten()
+        .max();
 
     let unpushed_attn_raw = unpushed_attn_res?;
     let bm_conflict_raw = bm_conflict_res?;
@@ -1174,7 +1231,10 @@ pub(crate) async fn probe_workspace_refs(
                 let d_refs: Vec<&str> = d_args.iter().map(String::as_str).collect();
                 let diff_raw = run_jj(root, &d_refs).await?;
                 if !diff_raw.trim().is_empty() {
-                    let all_range = format!("(heads(::@ & {tag_rev})..@) ~ empty()");
+                    // Omit `~ empty()` because jj considers a clean merge of
+                    // two diverged lines empty even when the combined tree
+                    // differs from either tagged parent.
+                    let all_range = format!("heads(::@ & {tag_rev})..@");
                     let a_args = with_view(&[
                         "log",
                         "--no-graph",
@@ -1185,7 +1245,8 @@ pub(crate) async fn probe_workspace_refs(
                     ]);
                     let a_refs: Vec<&str> = a_args.iter().map(String::as_str).collect();
                     let all_raw = run_jj(root, &a_refs).await?;
-                    count = all_raw.lines().filter(|l| !l.trim().is_empty()).count() as u32;
+                    count =
+                        (all_raw.lines().filter(|l| !l.trim().is_empty()).count() as u32).max(1);
                 }
             }
         }
@@ -1542,11 +1603,24 @@ fn parse_jj_file_changes(
 pub(crate) async fn load_log(
     root: &Path,
     behind_revset: &str,
+    snapshot_mode: JjSnapshotMode,
     scope: crate::commits::Scope,
 ) -> Result<crate::commits::Log> {
     use crate::commits::{Flow, Scope, LOG_LIMIT};
 
     ensure_available().await?;
+
+    let is_colocated = root.join(".git").exists();
+    let repo_id = resolve_repo_dir(root).ok();
+    let git_dir = repo_id.as_deref().and_then(resolve_git_dir);
+    let view_op_id = match repo_id.as_deref() {
+        Some(id) => resolve_colocated_view_op(root, id, git_dir.as_deref(), snapshot_mode).await?,
+        None => None,
+    };
+    let view_flag: Vec<String> = match &view_op_id {
+        Some(op) => vec!["--at-op".into(), op.clone()],
+        None => vec!["--ignore-working-copy".into()],
+    };
 
     let behind_trimmed = behind_revset.trim();
     let limit = format!("{}", LOG_LIMIT + 1);
@@ -1563,21 +1637,20 @@ pub(crate) async fn load_log(
 
     let run_graph = |revset: String| {
         let limit = limit.clone();
+        let view_flag = view_flag.clone();
         async move {
-            let mut cmd = jj_command_with_node(
-                root,
-                &[
-                    "log",
-                    "--ignore-working-copy",
-                    "-n",
-                    &limit,
-                    "-r",
-                    &revset,
-                    "-T",
-                    HISTORY_LOG_TEMPLATE,
-                ],
-                Some(HISTORY_LOG_NODE),
-            );
+            let mut args: Vec<String> = vec!["log".into()];
+            args.extend(view_flag);
+            args.extend([
+                "-n".into(),
+                limit,
+                "-r".into(),
+                revset,
+                "-T".into(),
+                HISTORY_LOG_TEMPLATE.into(),
+            ]);
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let mut cmd = jj_command_with_node(root, &refs, Some(HISTORY_LOG_NODE));
             let output = tokio::time::timeout(JJ_TIMEOUT, cmd.output())
                 .await
                 .map_err(|_| anyhow!("jj command timed out"))?
@@ -1591,6 +1664,7 @@ pub(crate) async fn load_log(
 
     let has_remote = quick_remote_url(root).is_some();
     let flow_limit = (LOG_LIMIT + 1).to_string();
+    let unpushed_revset = shared_unpushed_revset(is_colocated);
 
     let (raw_res, unpushed_raw, incoming_raw) = tokio::join!(
         async {
@@ -1607,43 +1681,38 @@ pub(crate) async fn load_log(
             if !has_remote {
                 return None;
             }
-            let revset = format!("({SHARED_UNPUSHED_REVSET}) ~ @");
-            try_jj(
-                root,
-                &[
-                    "--ignore-working-copy",
-                    "log",
-                    "--no-graph",
-                    "-n",
-                    &flow_limit,
-                    "-r",
-                    &revset,
-                    "-T",
-                    r#"commit_id ++ "\n""#,
-                ],
-            )
-            .await
+            let mut args = view_flag.clone();
+            args.extend([
+                "log".into(),
+                "--no-graph".into(),
+                "-n".into(),
+                flow_limit.clone(),
+                "-r".into(),
+                unpushed_revset.clone(),
+                "-T".into(),
+                r#"commit_id ++ "\n""#.into(),
+            ]);
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            try_jj(root, &refs).await
         },
         async {
             if behind_trimmed.is_empty() {
                 return None;
             }
             let revset = format!("(@..present({behind_trimmed})) ~ root()");
-            try_jj(
-                root,
-                &[
-                    "--ignore-working-copy",
-                    "log",
-                    "--no-graph",
-                    "-n",
-                    &flow_limit,
-                    "-r",
-                    &revset,
-                    "-T",
-                    r#"commit_id ++ "\n""#,
-                ],
-            )
-            .await
+            let mut args = view_flag.clone();
+            args.extend([
+                "log".into(),
+                "--no-graph".into(),
+                "-n".into(),
+                flow_limit.clone(),
+                "-r".into(),
+                revset,
+                "-T".into(),
+                r#"commit_id ++ "\n""#.into(),
+            ]);
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            try_jj(root, &refs).await
         }
     );
 
@@ -1988,12 +2057,33 @@ mod tests {
         }
     }
 
+    struct TestEnvGuard(PathBuf);
+    impl Drop for TestEnvGuard {
+        fn drop(&mut self) {
+            let mut reg = test_env_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(pos) = reg.iter().rposition(|(p, _)| p == &self.0) {
+                reg.remove(pos);
+            }
+        }
+    }
+
     async fn with_test_env<F, Fut, T>(env: &TestJjEnv, f: F) -> T
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = T>,
     {
-        TEST_JJ_ENV.scope(env.clone(), f()).await
+        let root = env.home.parent().unwrap().to_path_buf();
+        let prefix = root.canonicalize().unwrap_or(root);
+        {
+            let mut reg = test_env_registry()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reg.push((prefix.clone(), env.clone()));
+        }
+        let _guard = TestEnvGuard(prefix);
+        f().await
     }
 
     fn jj_cfg(root: &Path, snapshot: JjSnapshotMode) -> Config {
@@ -2054,14 +2144,14 @@ mod tests {
 
     #[test]
     fn parses_jj_versions_against_min_floor() {
-        assert_eq!(MIN_JJ_VERSION, (0, 41, 0));
+        assert_eq!(MIN_JJ_VERSION, (0, 44, 0));
         assert_eq!(parse_jj_version("jj 0.48.0\n").unwrap(), (0, 48, 0));
         assert_eq!(
-            parse_jj_version("jj 0.41.0-dev+abc123").unwrap(),
-            (0, 41, 0)
+            parse_jj_version("jj 0.44.0-dev+abc123").unwrap(),
+            (0, 44, 0)
         );
-        assert!(parse_jj_version("jj 0.40.9").unwrap() < MIN_JJ_VERSION);
-        assert!(parse_jj_version("jj 0.41.0").unwrap() >= MIN_JJ_VERSION);
+        assert!(parse_jj_version("jj 0.43.9").unwrap() < MIN_JJ_VERSION);
+        assert!(parse_jj_version("jj 0.44.0").unwrap() >= MIN_JJ_VERSION);
         assert!(parse_jj_version("not a version").is_err());
     }
 
@@ -2881,87 +2971,79 @@ auto-update-stale = true
     async fn multi_workspace_family_and_shared_graph_probing() {
         let dir = tempfile::tempdir().unwrap();
         let env = test_env(dir.path(), "");
-        let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         with_test_env(&env, || async {
-            SHARED_PROBE_COUNT
-                .scope(counter.clone(), async {
-                    let remote = dir.path().join("remote.git");
-                    std::fs::create_dir_all(&remote).unwrap();
-                    run_git_test(&remote, &["init", "--bare", "-b", "main"]);
+            let remote = dir.path().join("remote.git");
+            std::fs::create_dir_all(&remote).unwrap();
+            run_git_test(&remote, &["init", "--bare", "-b", "main"]);
 
-                    let main = dir.path().join("g").join("main");
-                    let ws2 = dir.path().join("g").join("ws2");
-                    std::fs::create_dir_all(&main).unwrap();
-                    run_jj_test(&main, &env, &["git", "init", "--no-colocate"]);
-                    run_jj_test(
-                        &main,
-                        &env,
-                        &["git", "remote", "add", "origin", remote.to_str().unwrap()],
-                    );
-                    std::fs::write(main.join("a.txt"), "v1\n").unwrap();
-                    run_jj_test(&main, &env, &["describe", "-m", "init"]);
-                    run_jj_test(&main, &env, &["bookmark", "create", "main", "-r", "@"]);
-                    run_jj_test(&main, &env, &["git", "push", "--bookmark", "main"]);
+            let main = dir.path().join("g").join("main");
+            let ws2 = dir.path().join("g").join("ws2");
+            std::fs::create_dir_all(&main).unwrap();
+            run_jj_test(&main, &env, &["git", "init", "--no-colocate"]);
+            run_jj_test(
+                &main,
+                &env,
+                &["git", "remote", "add", "origin", remote.to_str().unwrap()],
+            );
+            std::fs::write(main.join("a.txt"), "v1\n").unwrap();
+            run_jj_test(&main, &env, &["describe", "-m", "init"]);
+            run_jj_test(&main, &env, &["bookmark", "create", "main", "-r", "@"]);
+            run_jj_test(&main, &env, &["git", "push", "--bookmark", "main"]);
 
-                    run_jj_test(&main, &env, &["workspace", "add", ws2.to_str().unwrap()]);
-                    // Give ws2 an unsaved edit while main stays clean.
-                    std::fs::write(ws2.join("ws2.txt"), "work\n").unwrap();
+            run_jj_test(&main, &env, &["workspace", "add", ws2.to_str().unwrap()]);
+            // Give ws2 an unsaved edit while main stays clean.
+            std::fs::write(ws2.join("ws2.txt"), "work\n").unwrap();
 
-                    let main_c = main.canonicalize().unwrap();
-                    let ws2_c = ws2.canonicalize().unwrap();
+            let main_c = main.canonicalize().unwrap();
+            let ws2_c = ws2.canonicalize().unwrap();
+            let repo_id = resolve_repo_dir(&main_c).unwrap();
+            reset_shared_probe_count(&repo_id);
 
-                    assert_eq!(workspace_origin(&main_c), None);
-                    assert_eq!(workspace_origin(&ws2_c), Some(main_c.clone()));
+            assert_eq!(workspace_origin(&main_c), None);
+            assert_eq!(workspace_origin(&ws2_c), Some(main_c.clone()));
 
-                    let fam_from_main = workspace_family(&main_c).unwrap();
-                    let fam_from_ws2 = workspace_family(&ws2_c).unwrap();
-                    assert_eq!(fam_from_main, fam_from_ws2);
-                    assert_eq!(fam_from_main.origin, main_c);
-                    assert_eq!(fam_from_main.members, vec![main_c.clone(), ws2_c.clone()]);
+            let fam_from_main = workspace_family(&main_c).await.unwrap();
+            let fam_from_ws2 = workspace_family(&ws2_c).await.unwrap();
+            assert_eq!(fam_from_main, fam_from_ws2);
+            assert_eq!(fam_from_main.origin, main_c);
+            assert_eq!(fam_from_main.members, vec![main_c.clone(), ws2_c.clone()]);
 
-                    let cfg = std::sync::Arc::new(jj_cfg(dir.path(), JjSnapshotMode::Unrecorded));
-                    let (found, _) = crate::discover::discover(&cfg).unwrap();
-                    assert_eq!(found.len(), 2);
+            let cfg = std::sync::Arc::new(jj_cfg(dir.path(), JjSnapshotMode::Unrecorded));
+            let (found, _) = crate::discover::discover(&cfg).unwrap();
+            assert_eq!(found.len(), 2);
 
-                    let mut timings = crate::probe::Timings::default();
-                    let statuses = crate::probe::sweep_repos(
-                        cfg.clone(),
-                        found,
-                        std::collections::HashMap::new(),
-                        std::sync::Arc::new(crate::hold::Holds::default()),
-                        crate::probe::Tier::Full,
-                        &None,
-                        &mut timings,
-                    )
-                    .await;
-                    assert_eq!(statuses.len(), 2);
+            let mut timings = crate::probe::Timings::default();
+            let statuses = crate::probe::sweep_repos(
+                cfg.clone(),
+                found,
+                std::collections::HashMap::new(),
+                std::sync::Arc::new(crate::hold::Holds::default()),
+                crate::probe::Tier::Full,
+                &None,
+                &mut timings,
+            )
+            .await;
+            assert_eq!(statuses.len(), 2);
+            // Actually verify sweep_repos ran probe_shared_repo once across both workspaces.
+            assert_eq!(get_shared_probe_count(&repo_id), 1);
 
-                    let main_st = statuses.iter().find(|s| s.root == main_c).unwrap();
-                    let ws2_st = statuses.iter().find(|s| s.root == ws2_c).unwrap();
-                    assert_eq!(main_st.display_name(), "main");
-                    assert_eq!(ws2_st.display_name(), "main ↳ ws2");
-                    assert_eq!(main_st.state_label(), "clean");
-                    assert_eq!(ws2_st.state_label(), "dirty");
-                    assert_eq!(
-                        main_st.refs.as_ref().unwrap().jj.as_ref().unwrap().repo_id,
-                        ws2_st.refs.as_ref().unwrap().jj.as_ref().unwrap().repo_id
-                    );
+            let main_st = statuses.iter().find(|s| s.root == main_c).unwrap();
+            let ws2_st = statuses.iter().find(|s| s.root == ws2_c).unwrap();
+            assert_eq!(main_st.display_name(), "main");
+            assert_eq!(ws2_st.display_name(), "main ↳ ws2");
+            assert_eq!(main_st.state_label(), "clean");
+            assert_eq!(ws2_st.state_label(), "dirty");
+            // ws2's WIP @ must NOT count as main's AHEAD.
+            assert_eq!(main_st.unpushed_total(), 0);
+            assert_eq!(
+                main_st.refs.as_ref().unwrap().jj.as_ref().unwrap().repo_id,
+                ws2_st.refs.as_ref().unwrap().jj.as_ref().unwrap().repo_id
+            );
 
-                    // Verify shared graph computation runs once across both workspaces.
-                    let shared = probe_shared_repo(&main_c, &cfg).await.unwrap();
-                    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
-                    let r_main = probe_workspace_refs(&main_c, &shared, &cfg).await.unwrap();
-                    let r_ws2 = probe_workspace_refs(&ws2_c, &shared, &cfg).await.unwrap();
-                    assert_eq!(r_main.worktree_of, None);
-                    assert_eq!(r_ws2.worktree_of, Some(main_c.clone()));
-                    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
-
-                    // Forgetting ws2 drops it from workspace_family.
-                    run_jj_test(&main, &env, &["workspace", "forget", "ws2"]);
-                    let after = workspace_family(&main_c).unwrap();
-                    assert_eq!(after.members, vec![main_c]);
-                })
-                .await
+            // Forgetting ws2 drops it from workspace_family.
+            run_jj_test(&main, &env, &["workspace", "forget", "ws2"]);
+            let after = workspace_family(&main_c).await.unwrap();
+            assert_eq!(after.members, vec![main_c]);
         })
         .await;
     }
@@ -3063,7 +3145,11 @@ auto-update-stale = true
             run_jj_test(&multi, &env, &["new", "-m", "branch 1"]);
             std::fs::write(multi.join("1.txt"), "1\n").unwrap();
             run_jj_test(&multi, &env, &["tag", "set", "v1.0.0", "-r", "@"]);
-            run_jj_test(&multi, &env, &["new", "@-", "-m", "branch 2"]);
+            run_jj_test(
+                &multi,
+                &env,
+                &["new", "description(substring:\"base\")", "-m", "branch 2"],
+            );
             std::fs::write(multi.join("2.txt"), "2\n").unwrap();
             run_jj_test(&multi, &env, &["tag", "set", "v2.0.0", "-r", "@"]);
             run_jj_test(
@@ -3159,7 +3245,11 @@ auto-update-stale = true
                 multi_refs.described_tag.as_ref().map(|t| t.name.as_str()),
                 Some("v2.0.0")
             );
-            assert_eq!(multi_refs.commits_since_tag, Some(0));
+            assert_eq!(multi_refs.commits_since_tag, Some(1));
+            assert_eq!(
+                multi_st.release_state(),
+                crate::model::ReleaseState::NeedsRelease
+            );
 
             let off_st = probe("offbranch").await;
             let off_refs = off_st.refs.as_ref().unwrap();
@@ -3405,7 +3495,9 @@ auto-update-stale = true
             run_git_test(&seed, &["push", "origin", "main"]);
             run_jj_test(&repo, &env, &["git", "fetch", "--all-remotes"]);
 
-            let branch_log = load_log(&repo, "trunk()", Scope::Branch).await.unwrap();
+            let branch_log = load_log(&repo, "trunk()", JjSnapshotMode::Unrecorded, Scope::Branch)
+                .await
+                .unwrap();
             assert!(
                 branch_log
                     .commits
@@ -3423,7 +3515,9 @@ auto-update-stale = true
                 branch_log.commits
             );
 
-            let all_log = load_log(&repo, "trunk()", Scope::All).await.unwrap();
+            let all_log = load_log(&repo, "trunk()", JjSnapshotMode::Unrecorded, Scope::All)
+                .await
+                .unwrap();
             assert!(all_log.commits.len() >= branch_log.commits.len());
 
             // Broken trunk() alias still loads history cleanly.
@@ -3438,7 +3532,9 @@ auto-update-stale = true
                     "missing@origin",
                 ],
             );
-            let resilient = load_log(&repo, "trunk()", Scope::Branch).await.unwrap();
+            let resilient = load_log(&repo, "trunk()", JjSnapshotMode::Unrecorded, Scope::Branch)
+                .await
+                .unwrap();
             assert!(resilient
                 .commits
                 .iter()
@@ -3613,6 +3709,281 @@ New conflicts appeared in 1 commits:
             assert_eq!(opt_in_report.attempted, 1);
             assert_eq!(opt_in_report.failed, 0);
             assert_eq!(opt_in_report.skipped_jj, 0);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn local_unpublished_jj_tag_still_counts_as_unpushed() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path(), "");
+        with_test_env(&env, || async {
+            let remote = dir.path().join("remote.git");
+            std::fs::create_dir_all(&remote).unwrap();
+            run_git_test(&remote, &["init", "--bare", "-b", "main"]);
+
+            let repo = dir.path().join("g").join("localtag");
+            std::fs::create_dir_all(&repo).unwrap();
+            run_jj_test(&repo, &env, &["git", "init", "--no-colocate"]);
+            run_jj_test(
+                &repo,
+                &env,
+                &["git", "remote", "add", "origin", remote.to_str().unwrap()],
+            );
+            std::fs::write(repo.join("a.txt"), "v1\n").unwrap();
+            run_jj_test(&repo, &env, &["describe", "-m", "init"]);
+            run_jj_test(&repo, &env, &["bookmark", "create", "main", "-r", "@"]);
+            run_jj_test(&repo, &env, &["git", "push", "--bookmark", "main"]);
+
+            // Commit locally and place an unpushed jj tag on it.
+            run_jj_test(&repo, &env, &["new", "main", "-m", "local tagged work"]);
+            std::fs::write(repo.join("loc.txt"), "loc\n").unwrap();
+            run_jj_test(&repo, &env, &["tag", "set", "v42", "-r", "@"]);
+            run_jj_test(&repo, &env, &["new", "-m", "wc"]);
+
+            let cfg = jj_cfg(dir.path(), JjSnapshotMode::Unrecorded);
+            let (found, _) = crate::discover::discover(&cfg).unwrap();
+            let status =
+                crate::probe::probe_one(&found[0], &cfg, None, crate::probe::Tier::Full, true)
+                    .await;
+            assert!(status.error.is_none(), "{:?}", status.error);
+            assert_eq!(status.unpushed_total(), 1);
+            assert_eq!(status.state_label(), "unpushed");
+
+            // Tagging a dirty @ directly (even with immutable_heads overridden
+            // so jj keeps @ in place) must not make WORK_TEMPLATE report clean.
+            std::fs::write(repo.join("wip.txt"), "wip\n").unwrap();
+            run_jj_test(&repo, &env, &["status"]);
+            run_jj_test(
+                &repo,
+                &env,
+                &[
+                    "--config",
+                    r#"revset-aliases."immutable_heads()"="none()""#,
+                    "tag",
+                    "set",
+                    "v43",
+                    "-r",
+                    "@",
+                ],
+            );
+            let (work, _) = probe_work(&repo, &cfg.status, JjSnapshotMode::Unrecorded)
+                .await
+                .unwrap();
+            assert!(
+                !work.files.is_empty(),
+                "dirty @ tagged locally must stay dirty"
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn colocated_secondary_workspace_work_key_tracks_git_pointer_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path(), "");
+        with_test_env(&env, || async {
+            let main = dir.path().join("g").join("co");
+            let ws2 = dir.path().join("g").join("co-ws2");
+            std::fs::create_dir_all(&main).unwrap();
+            run_jj_test(&main, &env, &["git", "init", "--colocate"]);
+            std::fs::write(main.join("a.txt"), "v1\n").unwrap();
+            run_jj_test(&main, &env, &["describe", "-m", "init"]);
+            run_jj_test(&main, &env, &["bookmark", "create", "main", "-r", "@"]);
+            run_jj_test(&main, &env, &["workspace", "add", ws2.to_str().unwrap()]);
+            if !ws2.join(".git").exists() {
+                // Older jj versions only colocate secondary workspaces when created with git worktree.
+                return;
+            }
+            assert!(
+                ws2.join(".git").is_file(),
+                "secondary colocated workspace uses a .git pointer file"
+            );
+
+            let before = work_key(&ws2, JjSnapshotMode::Unrecorded);
+            assert!(before.jj.as_ref().unwrap().git_head_mtime.is_some());
+            assert!(before.jj.as_ref().unwrap().git_index_mtime.is_some());
+
+            std::fs::write(ws2.join("b.txt"), "git commit\n").unwrap();
+            run_git_test(&ws2, &["add", "b.txt"]);
+            run_git_test(&ws2, &["commit", "-m", "plain git commit"]);
+
+            let after = work_key(&ws2, JjSnapshotMode::Unrecorded);
+            assert_ne!(before, after);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn quiet_user_config_preserves_uncommitted_patch_and_fetch_summary() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path(), "[ui]\nquiet = true\n");
+        with_test_env(&env, || async {
+            let remote = dir.path().join("remote.git");
+            std::fs::create_dir_all(&remote).unwrap();
+            run_git_test(&remote, &["init", "--bare", "-b", "main"]);
+            let seed = dir.path().join("seed");
+            std::fs::create_dir_all(&seed).unwrap();
+            run_git_test(&seed, &["init", "-b", "main"]);
+            std::fs::write(seed.join("a.txt"), "base\n").unwrap();
+            run_git_test(&seed, &["add", "."]);
+            run_git_test(&seed, &["commit", "-m", "initial"]);
+            run_git_test(
+                &seed,
+                &["remote", "add", "origin", remote.to_str().unwrap()],
+            );
+            run_git_test(&seed, &["push", "-u", "origin", "main"]);
+
+            let repo = dir.path().join("g").join("quiet");
+            std::fs::create_dir_all(repo.parent().unwrap()).unwrap();
+            run_jj_test(
+                dir.path(),
+                &env,
+                &[
+                    "git",
+                    "clone",
+                    remote.to_str().unwrap(),
+                    repo.to_str().unwrap(),
+                ],
+            );
+
+            // Unrecorded edit under ui.quiet=true must still return a non-empty patch.
+            std::fs::write(repo.join("unsaved.txt"), "hello quiet\n").unwrap();
+            let uncommitted = load_uncommitted(&repo, JjSnapshotMode::Unrecorded)
+                .await
+                .unwrap();
+            assert!(
+                !uncommitted.files.is_empty(),
+                "expected unsaved file in list"
+            );
+            assert!(
+                !uncommitted.patch.is_empty(),
+                "ui.quiet=true must not suppress uncommitted op id for patch"
+            );
+
+            // Remote advance under ui.quiet=true must still report updated bookmark.
+            std::fs::write(seed.join("r.txt"), "remote\n").unwrap();
+            run_git_test(&seed, &["add", "."]);
+            run_git_test(&seed, &["commit", "-m", "remote advance"]);
+            run_git_test(&seed, &["push", "origin", "main"]);
+
+            let summary = fetch(&repo, Duration::from_secs(30)).await.unwrap();
+            assert!(summary.bookmarks_updated >= 1, "{summary:?}");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn colocated_git_fetch_shows_incoming_in_history_log() {
+        use crate::commits::{Flow, Scope};
+
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path(), "");
+        with_test_env(&env, || async {
+            let remote = dir.path().join("remote.git");
+            std::fs::create_dir_all(&remote).unwrap();
+            run_git_test(&remote, &["init", "--bare", "-b", "main"]);
+            let seed = dir.path().join("seed");
+            std::fs::create_dir_all(&seed).unwrap();
+            run_git_test(&seed, &["init", "-b", "main"]);
+            std::fs::write(seed.join("a.txt"), "v1\n").unwrap();
+            run_git_test(&seed, &["add", "."]);
+            run_git_test(&seed, &["commit", "-m", "initial"]);
+            run_git_test(
+                &seed,
+                &["remote", "add", "origin", remote.to_str().unwrap()],
+            );
+            run_git_test(&seed, &["push", "-u", "origin", "main"]);
+
+            let co = dir.path().join("g").join("co");
+            std::fs::create_dir_all(co.parent().unwrap()).unwrap();
+            run_git_test(
+                dir.path(),
+                &["clone", remote.to_str().unwrap(), co.to_str().unwrap()],
+            );
+            run_jj_test(&co, &env, &["git", "init", "--colocate"]);
+
+            // Push upstream and run plain `git fetch` (not `jj git fetch`).
+            std::fs::write(seed.join("up.txt"), "upstream\n").unwrap();
+            run_git_test(&seed, &["add", "."]);
+            run_git_test(&seed, &["commit", "-m", "upstream commit"]);
+            run_git_test(&seed, &["push", "origin", "main"]);
+            std::thread::sleep(Duration::from_millis(1100));
+            run_git_test(&co, &["fetch", "origin"]);
+
+            let log = load_log(&co, "trunk()", JjSnapshotMode::Unrecorded, Scope::Branch)
+                .await
+                .unwrap();
+            assert!(
+                log.commits
+                    .iter()
+                    .any(|c| c.subject == "upstream commit" && c.flow == Flow::Incoming),
+                "{:?}",
+                log.commits
+            );
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn mixed_git_worktree_and_jj_workspace_family_stays_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path(), "");
+        with_test_env(&env, || async {
+            let co = dir.path().join("g").join("co");
+            let jj_ws = dir.path().join("g").join("co-jj");
+            let git_wt = dir.path().join("g").join("co-gwt");
+            std::fs::create_dir_all(&co).unwrap();
+            run_git_test(&co, &["init", "-q", "-b", "main"]);
+            std::fs::write(co.join("a.txt"), "v1\n").unwrap();
+            run_git_test(&co, &["add", "a.txt"]);
+            run_git_test(&co, &["commit", "-qm", "init"]);
+            run_jj_test(&co, &env, &["git", "init", "--colocate"]);
+            run_jj_test(
+                &co,
+                &env,
+                &["workspace", "add", "--no-colocate", jj_ws.to_str().unwrap()],
+            );
+            run_git_test(
+                &co,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    git_wt.to_str().unwrap(),
+                    "-b",
+                    "gwt",
+                    "main",
+                ],
+            );
+
+            let co_c = co.canonicalize().unwrap();
+            let jj_ws_c = jj_ws.canonicalize().unwrap();
+            let git_wt_c = git_wt.canonicalize().unwrap();
+
+            for (root, vcs) in [
+                (&co_c, crate::model::VcsKind::Jj),
+                (&jj_ws_c, crate::model::VcsKind::Jj),
+                (&git_wt_c, crate::model::VcsKind::Git),
+            ] {
+                let fam = crate::resolve_combined_family(root, vcs, true)
+                    .await
+                    .unwrap();
+                assert_eq!(fam.origin, co_c);
+                assert!(fam.members.contains(&co_c), "{fam:?}");
+                assert!(fam.members.contains(&jj_ws_c), "{fam:?}");
+                assert!(fam.members.contains(&git_wt_c), "{fam:?}");
+            }
+
+            // Malformed `.git` file must return an error on the pure git path.
+            let bad = dir.path().join("g").join("bad");
+            std::fs::create_dir_all(&bad).unwrap();
+            std::fs::write(bad.join(".git"), "invalid").unwrap();
+            assert!(
+                crate::resolve_combined_family(&bad, crate::model::VcsKind::Git, false)
+                    .await
+                    .is_err()
+            );
         })
         .await;
     }

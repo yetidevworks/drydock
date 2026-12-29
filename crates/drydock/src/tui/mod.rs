@@ -579,6 +579,8 @@ enum Input {
     History(Box<history::Loaded>),
     /// A status message raised by a background task (e.g. a fetch summary).
     Notify(String),
+    /// Repos confirmed gone from disk or detached during async reconciliation.
+    RemoveRoots(Vec<PathBuf>),
     Tick,
 }
 
@@ -793,6 +795,14 @@ async fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut A
                 app.notify(msg);
                 dirty = true;
             }
+            Input::RemoveRoots(gone) => {
+                if !gone.is_empty() {
+                    app.repos.retain(|r| !gone.contains(&r.root));
+                    app.reindex();
+                    app.recompute();
+                    dirty = true;
+                }
+            }
         }
 
         if app.should_quit {
@@ -927,11 +937,15 @@ fn reprobe_paths(app: &mut App, paths: Vec<PathBuf>, tx: &mpsc::UnboundedSender<
         }
     };
     let mut gone: Vec<PathBuf> = Vec::new();
+    let mut jj_groups: HashMap<PathBuf, (PathBuf, bool, Vec<RepoStatus>)> = HashMap::new();
+    let mut jj_group_roots: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
     for path in &paths {
         add(app, &mut targets, path);
 
-        // For jj repos, reconcile sibling workspaces and refresh all known
-        // workspaces sharing the canonical `.jj/repo` when op_heads moved.
+        // Track jj groups using fast zero-subprocess `.jj/repo` and `op_heads`
+        // reads; actual `jj workspace list` enumeration runs asynchronously so
+        // the TUI event loop can never block or hang.
         if app.cfg.jj.enabled && path.join(".jj").exists() {
             if let Ok(repo_id) = crate::jj::resolve_repo_dir(path) {
                 let current_heads = crate::jj::current_op_heads(path);
@@ -943,31 +957,22 @@ fn reprobe_paths(app: &mut App, paths: Vec<PathBuf>, tx: &mpsc::UnboundedSender<
                         .map(|jk| &jk.op_heads)
                 });
                 let heads_changed = prev_heads != Some(&current_heads);
+                let entry = jj_groups
+                    .entry(repo_id.clone())
+                    .or_insert_with(|| (path.clone(), false, Vec::new()));
                 if heads_changed {
-                    if let Some(family) = crate::jj::workspace_family(path) {
-                        for repo in &app.repos {
-                            let shares_repo = repo
-                                .refs
-                                .as_ref()
-                                .and_then(|r| r.jj.as_ref())
-                                .is_some_and(|j| j.repo_id == repo_id);
-                            if shares_repo && !family.members.contains(&repo.root) {
-                                gone.push(repo.root.clone());
-                            }
-                        }
-                        for member in &family.members {
-                            add(app, &mut targets, member);
-                        }
-                    } else {
-                        for repo in &app.repos {
-                            let shares_repo = repo
-                                .refs
-                                .as_ref()
-                                .and_then(|r| r.jj.as_ref())
-                                .is_some_and(|j| j.repo_id == repo_id);
-                            if shares_repo {
-                                add(app, &mut targets, &repo.root);
-                            }
+                    entry.1 = true;
+                }
+                if heads_changed {
+                    for repo in &app.repos {
+                        let shares_repo = repo
+                            .refs
+                            .as_ref()
+                            .and_then(|r| r.jj.as_ref())
+                            .is_some_and(|j| j.repo_id == repo_id);
+                        if shares_repo && !entry.2.iter().any(|s| s.root == repo.root) {
+                            entry.2.push(repo.clone());
+                            jj_group_roots.insert(repo.root.clone());
                         }
                     }
                 }
@@ -980,11 +985,13 @@ fn reprobe_paths(app: &mut App, paths: Vec<PathBuf>, tx: &mpsc::UnboundedSender<
         }
         // A worktree removed from this repo has no files left to send an
         // event of its own; the watcher reports the repo it was removed from
-        // instead. Settle that repo's worktrees against git's list.
+        // instead. Scope removal strictly to git rows so non-colocated jj
+        // workspaces sharing the same origin are never dropped here.
         if let Some(family) = git::worktree_family(path).filter(|f| &f.origin == path) {
             gone.extend(
                 app.repos
                     .iter()
+                    .filter(|r| r.vcs.is_git())
                     .filter(|r| r.worktree_of() == Some(path.as_path()))
                     .filter(|r| !family.members.contains(&r.root))
                     .map(|r| r.root.clone()),
@@ -1004,13 +1011,42 @@ fn reprobe_paths(app: &mut App, paths: Vec<PathBuf>, tx: &mpsc::UnboundedSender<
         app.reindex();
         app.recompute();
     }
-    if targets.is_empty() {
+
+    let mut git_targets: Vec<(PathBuf, String, String, crate::model::VcsKind)> = Vec::new();
+    for (root, group, name, vcs) in targets {
+        if vcs.is_jj() {
+            if let Ok(repo_id) = crate::jj::resolve_repo_dir(&root) {
+                let entry = jj_groups
+                    .entry(repo_id)
+                    .or_insert_with(|| (root.clone(), false, Vec::new()));
+                if !entry.2.iter().any(|s| s.root == root) {
+                    let prev = app
+                        .by_root
+                        .get(&root)
+                        .map(|&i| app.repos[i].clone())
+                        .unwrap_or_else(|| {
+                            let mut r = RepoStatus::new(root.clone(), group, name);
+                            r.vcs = vcs;
+                            r
+                        });
+                    entry.2.push(prev);
+                    jj_group_roots.insert(root);
+                }
+            } else {
+                git_targets.push((root, group, name, vcs));
+            }
+        } else if !jj_group_roots.contains(&root) {
+            git_targets.push((root, group, name, vcs));
+        }
+    }
+
+    if git_targets.is_empty() && jj_groups.is_empty() {
         return;
     }
 
     let cfg = app.cfg.clone();
     let tx = tx.clone();
-    let cached: HashMap<PathBuf, RepoStatus> = targets
+    let cached: HashMap<PathBuf, RepoStatus> = git_targets
         .iter()
         .filter_map(|(root, _, _, _)| {
             app.by_root
@@ -1020,7 +1056,7 @@ fn reprobe_paths(app: &mut App, paths: Vec<PathBuf>, tx: &mpsc::UnboundedSender<
         .collect();
 
     tokio::spawn(async move {
-        for (root, group, name, vcs) in targets {
+        for (root, group, name, vcs) in git_targets {
             let d = crate::discover::Discovered {
                 root: root.clone(),
                 group,
@@ -1034,7 +1070,45 @@ fn reprobe_paths(app: &mut App, paths: Vec<PathBuf>, tx: &mpsc::UnboundedSender<
                 .send(Input::Probe(probe::Event::Work(Box::new(status))))
                 .is_err()
             {
-                break;
+                return;
+            }
+        }
+
+        for (repo_id, (representative, heads_changed, mut siblings)) in jj_groups {
+            if heads_changed {
+                if let Some(family) = crate::jj::workspace_family(&representative).await {
+                    let mut remove = Vec::new();
+                    siblings.retain(|sib| {
+                        if family.members.contains(&sib.root) {
+                            return true;
+                        }
+                        let still_same_repo = sib.root.join(".jj").exists()
+                            && crate::jj::resolve_repo_dir(&sib.root).ok().as_ref()
+                                == Some(&repo_id);
+                        if still_same_repo {
+                            // Keep moved workspaces that still point to this repo_id.
+                            true
+                        } else {
+                            remove.push(sib.root.clone());
+                            false
+                        }
+                    });
+                    if !remove.is_empty() {
+                        let _ = tx.send(Input::RemoveRoots(remove));
+                    }
+                    for member in &family.members {
+                        if !siblings.iter().any(|s| s.root == *member) {
+                            if let Some(d) = crate::discover::admit(&cfg, member) {
+                                let mut r = RepoStatus::new(d.root, d.group, d.name);
+                                r.vcs = d.vcs;
+                                siblings.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+            if !siblings.is_empty() {
+                reprobe_jj_siblings(&cfg, &tx, &representative, siblings, true).await;
             }
         }
     });
@@ -1720,8 +1794,10 @@ async fn reprobe_jj_siblings(
                 &unlimited,
             )
             .await;
+            probe::fill_visibility(&mut status, cfg, Some(&previous), &unlimited).await;
             let _ = tx.send(Input::Probe(probe::Event::Work(Box::new(status))));
         } else {
+            probe::fill_visibility(&mut status, cfg, Some(&previous), &unlimited).await;
             let _ = tx.send(Input::Probe(probe::Event::Refs(Box::new(status))));
         }
     }
@@ -2793,6 +2869,144 @@ mod tests {
         assert!(app.history.is_some());
         assert!(matches!(app.mode, Mode::History));
         history::close(&mut app);
+    }
+
+    #[tokio::test]
+    async fn reprobe_paths_on_colocated_origin_keeps_non_colocated_jj_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = dir.path().join("g").join("co");
+        let jj_ws = dir.path().join("g").join("co-jj");
+        std::fs::create_dir_all(&co).unwrap();
+        std::fs::create_dir_all(&jj_ws).unwrap();
+
+        let status = |cwd: &std::path::Path, args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@e")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@e")
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(status(&co, &["init", "-q", "-b", "main"]));
+        assert!(status(&co, &["commit", "-qm", "init", "--allow-empty"]));
+
+        let co_c = co.canonicalize().unwrap();
+        let jj_ws_c = jj_ws.canonicalize().unwrap();
+
+        let mut cfg = Config::default();
+        cfg.jj.enabled = true;
+        cfg.roots = vec![dir.path().to_string_lossy().to_string()];
+        let mut app = App::new(Arc::new(cfg));
+
+        let mut origin_row = RepoStatus::new(co_c.clone(), "g".into(), "co".into());
+        origin_row.vcs = crate::model::VcsKind::Jj;
+        let mut sibling_row = RepoStatus::new(jj_ws_c.clone(), "g".into(), "co-jj".into());
+        sibling_row.vcs = crate::model::VcsKind::Jj;
+        sibling_row.refs = Some(crate::model::RefsInfo {
+            head: crate::model::Head::Jj {
+                change_id: "abcdefgh".into(),
+                bookmarks: Vec::new(),
+            },
+            branches: Vec::new(),
+            last_commit: None,
+            stashes: 0,
+            operation: None,
+            newest_tag: None,
+            described_tag: None,
+            commits_since_tag: None,
+            since_tag_subjects: Vec::new(),
+            tags_orphaned: false,
+            index_mtime: None,
+            fetched_at: None,
+            remote_url: None,
+            changelog: None,
+            is_bare: false,
+            is_shallow: false,
+            worktree_of: Some(co_c.clone()),
+            jj: Some(crate::model::JjInfo {
+                hold_pin: None,
+                unpushed: 0,
+                behind: Some(0),
+                attention: crate::model::JjAttention::default(),
+                is_colocated: false,
+                repo_id: co_c.join(".jj/repo"),
+            }),
+        });
+        app.repos = vec![origin_row, sibling_row];
+        app.reindex();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        reprobe_paths(&mut app, vec![co_c], &tx);
+        assert!(
+            app.repos.iter().any(|r| r.root == jj_ws_c),
+            "git worktree reconciliation must never drop jj siblings"
+        );
+    }
+
+    #[tokio::test]
+    async fn reprobe_jj_siblings_preserves_cached_visibility() {
+        use crate::model::{Visibility, VisibilityInfo, VisibilityStatus};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("g").join("missing-jj");
+        let mut cfg = Config::default();
+        cfg.jj.enabled = true;
+        cfg.visibility.enabled = true;
+        let cfg = Arc::new(cfg);
+
+        let mut prev = RepoStatus::new(repo_root.clone(), "g".into(), "missing-jj".into());
+        prev.vcs = crate::model::VcsKind::Jj;
+        prev.visibility = Some(VisibilityInfo {
+            status: VisibilityStatus::Known(Visibility::Private),
+            checked_at: git::now_unix(),
+        });
+        prev.refs = Some(crate::model::RefsInfo {
+            head: crate::model::Head::Jj {
+                change_id: "abcdefgh".into(),
+                bookmarks: Vec::new(),
+            },
+            branches: Vec::new(),
+            last_commit: None,
+            stashes: 0,
+            operation: None,
+            newest_tag: None,
+            described_tag: None,
+            commits_since_tag: None,
+            since_tag_subjects: Vec::new(),
+            tags_orphaned: false,
+            index_mtime: None,
+            fetched_at: None,
+            remote_url: Some("git@github.com:o/missing-jj.git".into()),
+            changelog: None,
+            is_bare: false,
+            is_shallow: false,
+            worktree_of: None,
+            jj: Some(crate::model::JjInfo {
+                hold_pin: None,
+                unpushed: 0,
+                behind: Some(0),
+                attention: crate::model::JjAttention::default(),
+                is_colocated: false,
+                repo_id: repo_root.join(".jj/repo"),
+            }),
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        reprobe_jj_siblings(&cfg, &tx, &repo_root, vec![prev], false).await;
+        let Input::Probe(probe::Event::Refs(updated) | probe::Event::Work(updated)) =
+            rx.recv().await.unwrap()
+        else {
+            panic!("expected probe event");
+        };
+        assert_eq!(
+            updated.visibility.as_ref().map(|v| &v.status),
+            Some(&VisibilityStatus::Known(Visibility::Private))
+        );
     }
 
     #[test]
