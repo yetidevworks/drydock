@@ -263,8 +263,12 @@ impl RefsInfo {
             .map(|b| b.committed_at)
             .max()
             .unwrap_or(0);
-        let head_at = self.last_commit.as_ref().map(|c| c.at).unwrap_or(0);
-        branch_max.max(head_at)
+        if self.jj.is_some() {
+            let head_at = self.last_commit.as_ref().map(|c| c.at).unwrap_or(0);
+            branch_max.max(head_at)
+        } else {
+            branch_max
+        }
     }
 }
 
@@ -313,14 +317,24 @@ impl WorkInfo {
 /// jj-specific cache validity fingerprint for tier 2.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct JjWorkKey {
+    #[serde(default)]
+    pub snapshot_mode: crate::config::JjSnapshotMode,
     pub op_heads: Vec<String>,
     pub checkout_mtime: Option<i64>,
     pub checkout_size: Option<u64>,
     pub tree_state_mtime: Option<i64>,
     pub tree_state_size: Option<u64>,
     pub git_head_mtime: Option<i64>,
+    #[serde(default)]
+    pub git_head_size: Option<u64>,
     pub git_index_mtime: Option<i64>,
     pub git_index_size: Option<u64>,
+    #[serde(default)]
+    pub git_packed_refs_mtime: Option<i64>,
+    #[serde(default)]
+    pub git_packed_refs_size: Option<u64>,
+    #[serde(default)]
+    pub git_refs_mtime: Option<i64>,
 }
 
 /// Cache validity key for tier 2. If HEAD, the index and the ignore rules
@@ -892,12 +906,26 @@ impl RepoStatus {
             .or_else(|| refs.current_branch().map(|b| b.sha.as_str()))
     }
 
+    /// The commit a manual hold pins to: HEAD for git repos, and `@-` (or
+    /// sorted parent commit ids for a merge `@`) for jj repos so editing `@`
+    /// keeps the hold active until `jj new` or rewriting `@-`.
+    pub fn hold_pin_sha(&self) -> Option<&str> {
+        if self.vcs.is_jj() {
+            return self
+                .refs
+                .as_ref()
+                .and_then(|r| r.jj.as_ref())
+                .and_then(|j| j.hold_pin.as_deref());
+        }
+        self.head_sha()
+    }
+
     /// Whether the hold on this repo still covers what's checked out. A hold
     /// placed at a commit that HEAD has since moved past is spent: it stays in
     /// the file so `drydock holds` can say it lifted, and suppresses nothing.
     pub fn hold_active(&self) -> bool {
         match &self.hold {
-            Some(hold) => hold.covers(self.head_sha()),
+            Some(hold) => hold.covers(self.hold_pin_sha()),
             None => false,
         }
     }

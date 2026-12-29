@@ -180,7 +180,7 @@ pub struct App {
 
 impl App {
     pub fn new(cfg: Arc<Config>) -> Self {
-        let mut repos: Vec<RepoStatus> = cache::load().into_values().collect();
+        let mut repos: Vec<RepoStatus> = cache::load_for(&cfg).into_values().collect();
         repos.sort_by(|a, b| a.root.cmp(&b.root));
         // The cache has whatever holds were on these rows when it was written.
         // The holds file is the authority, and it may have moved since.
@@ -766,7 +766,7 @@ async fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut A
                 let roots: Vec<PathBuf> = app
                     .repos
                     .iter()
-                    .filter(|r| !r.vcs.is_jj())
+                    .filter(|r| !is_jj_repo(&app.cfg, r))
                     .filter(|r| {
                         r.refs
                             .as_ref()
@@ -856,6 +856,13 @@ fn start_sweep(app: &mut App, tx: &mpsc::UnboundedSender<Input>, tier: Tier) {
     app.sweep_started = Some(Instant::now());
     let cfg = app.cfg.clone();
     let tx = tx.clone();
+    // Seed sweeps from live in-memory rows so unrecorded watcher updates are
+    // not reverted by older disk cache entries on the next periodic sweep.
+    let seed_cache: HashMap<PathBuf, RepoStatus> = app
+        .repos
+        .iter()
+        .map(|r| (r.root.clone(), r.clone()))
+        .collect();
     tokio::spawn(async move {
         let (ptx, mut prx) = mpsc::unbounded_channel::<probe::Event>();
         let forward = tokio::spawn(async move {
@@ -865,7 +872,10 @@ fn start_sweep(app: &mut App, tx: &mpsc::UnboundedSender<Input>, tier: Tier) {
                 }
             }
         });
-        if let Err(err) = probe::sweep(cfg, tier, probe::Fetch::Skip, Some(ptx)).await {
+        if let Err(err) =
+            probe::sweep_with_cache(cfg, tier, probe::Fetch::Skip, Some(seed_cache), Some(ptx))
+                .await
+        {
             tracing::warn!(error = %format!("{err:#}"), "sweep failed");
         }
         let _ = forward.await;
@@ -884,11 +894,18 @@ fn reprobe_paths(app: &mut App, paths: Vec<PathBuf>, tx: &mpsc::UnboundedSender<
         }
         if let Some(&idx) = app.by_root.get(path) {
             let repo = &app.repos[idx];
+            // Re-detect backend from disk so converting a repo (e.g.
+            // `jj git init --colocate`) takes effect immediately.
+            let vcs = if app.cfg.jj.enabled && path.join(".jj").exists() {
+                crate::model::VcsKind::Jj
+            } else {
+                crate::model::VcsKind::Git
+            };
             targets.push((
                 repo.root.clone(),
                 repo.group.clone(),
                 repo.name.clone(),
-                repo.vcs,
+                vcs,
             ));
         } else if let Some(d) = crate::discover::admit(&app.cfg, path) {
             // New since the last sweep: a fresh clone, or a worktree just
@@ -900,12 +917,8 @@ fn reprobe_paths(app: &mut App, paths: Vec<PathBuf>, tx: &mpsc::UnboundedSender<
     let mut gone: Vec<PathBuf> = Vec::new();
     for path in &paths {
         add(app, &mut targets, path);
-        // Colocated jj repos do not use git worktree reconciliation in Stage 1.
-        let is_jj = targets
-            .iter()
-            .find(|(root, _, _, _)| root == path)
-            .is_some_and(|(_, _, _, vcs)| vcs.is_jj());
-        if is_jj {
+        // Non-colocated jj repos have no git worktree list to reconcile.
+        if !path.join(".git").exists() {
             continue;
         }
         // A worktree removed from this repo has no files left to send an
@@ -1445,10 +1458,14 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, tx: &mpsc::UnboundedSender<In
     }
 }
 
+fn is_jj_repo(cfg: &Config, repo: &RepoStatus) -> bool {
+    repo.vcs.is_jj() || (cfg.jj.enabled && repo.root.join(".jj").exists())
+}
+
 /// Fetch one repo, then re-probe it so the behind count updates.
 fn fetch_selected(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
     let Some(repo) = app.current() else { return };
-    if repo.vcs.is_jj() {
+    if is_jj_repo(&app.cfg, repo) {
         app.notify("Fetch is not yet enabled for jj repos (run `jj git fetch --all-remotes`)");
         return;
     }
@@ -1476,7 +1493,7 @@ fn fetch_visible(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
         .iter()
         .map(|i| &app.repos[*i])
         .filter(|r| {
-            if r.vcs.is_jj() {
+            if is_jj_repo(&app.cfg, r) {
                 skipped_jj += 1;
                 return false;
             }
@@ -1531,7 +1548,7 @@ fn fetch_fleet(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
 fn fleet_roots(app: &App) -> Vec<PathBuf> {
     app.repos
         .iter()
-        .filter(|r| !r.vcs.is_jj())
+        .filter(|r| !is_jj_repo(&app.cfg, r))
         .filter(|r| {
             r.refs
                 .as_ref()
@@ -1554,7 +1571,7 @@ fn spawn_fetch(app: &App, tx: &mpsc::UnboundedSender<Input>, roots: Vec<PathBuf>
                 .get(root)
                 .map(|&i| (root.clone(), app.repos[i].clone()))
         })
-        .filter(|(_, r)| !r.vcs.is_jj())
+        .filter(|(_, r)| !is_jj_repo(&cfg, r))
         .collect();
 
     tokio::spawn(async move {
@@ -1611,7 +1628,7 @@ fn hold_action(repo: &RepoStatus, now: i64) -> HoldAction {
             repo.slug()
         ));
     }
-    let Some(sha) = repo.head_sha() else {
+    let Some(sha) = repo.hold_pin_sha() else {
         return HoldAction::Refuse(format!("{} hasn't been probed yet", repo.slug()));
     };
     HoldAction::Place(Box::new(hold::Hold {
@@ -2509,6 +2526,18 @@ mod tests {
             app.active_message()
                 .unwrap_or_default()
                 .contains("non-colocated jj repos"),
+            "{:?}",
+            app.active_message()
+        );
+
+        // `space` history view refuses cleanly on jj repos in Stage 1.
+        history::open(&mut app, &tx);
+        assert!(app.history.is_none());
+        assert!(matches!(app.mode, Mode::Normal));
+        assert!(
+            app.active_message()
+                .unwrap_or_default()
+                .contains("History view is not yet enabled for jj repos"),
             "{:?}",
             app.active_message()
         );

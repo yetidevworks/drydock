@@ -43,5 +43,29 @@ jobs:
       - name: clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      - name: Install jj
+        shell: bash
+        run: |
+          JJ_VERSION="v0.48.0"
+          ARCH="$(uname -m)"
+          case "$(uname -s)" in
+            Linux)
+              TARGET="${ARCH}-unknown-linux-musl"
+              ;;
+            Darwin)
+              if [ "$ARCH" = "arm64" ]; then ARCH="aarch64"; fi
+              TARGET="${ARCH}-apple-darwin"
+              ;;
+            *)
+              echo "Unsupported OS: $(uname -s)" >&2
+              exit 1
+              ;;
+          esac
+          URL="https://github.com/jj-vcs/jj/releases/download/${JJ_VERSION}/jj-${JJ_VERSION}-${TARGET}.tar.gz"
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL "$URL" | tar -xz -C "$HOME/.local/bin" jj
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          "$HOME/.local/bin/jj" --version
+
       - name: test
         run: cargo test --all-targets

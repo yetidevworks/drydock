@@ -868,6 +868,40 @@ mod tests {
         assert!(!detail.contains("\"jj\""), "{detail}");
     }
 
+    #[test]
+    fn detached_git_head_activity_keeps_branch_max_timestamp() {
+        let mut repo = RepoStatus::new("/tmp/x".into(), "g".into(), "r".into());
+        repo.refs = Some(crate::model::RefsInfo {
+            head: crate::model::Head::Detached {
+                sha: "deadbee".into(),
+            },
+            branches: vec![branch("main", 0, 0)], // committed_at = 1_000
+            last_commit: Some(crate::model::CommitInfo {
+                sha: "deadbee".into(),
+                at: 9_999,
+                subject: "detached".into(),
+                author: "a".into(),
+            }),
+            stashes: 0,
+            operation: None,
+            newest_tag: None,
+            described_tag: None,
+            commits_since_tag: Some(0),
+            since_tag_subjects: Vec::new(),
+            tags_orphaned: false,
+            index_mtime: None,
+            fetched_at: Some(1_000),
+            remote_url: None,
+            changelog: None,
+            is_bare: false,
+            is_shallow: false,
+            worktree_of: None,
+            jj: None,
+        });
+        assert_eq!(repo.activity_at(), 1_000);
+        assert_eq!(view(&repo, 2_000).activity_at, 1_000);
+    }
+
     fn branch(name: &str, ahead: u32, behind: u32) -> crate::model::BranchInfo {
         crate::model::BranchInfo {
             name: name.into(),

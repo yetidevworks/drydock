@@ -59,6 +59,27 @@ pub fn load() -> HashMap<PathBuf, RepoStatus> {
     }
 }
 
+/// Load the cache, filtering out jj entries when `jj.enabled` is false so
+/// toggling the feature flag off immediately restores zero-impact git behavior.
+pub fn load_for(cfg: &crate::config::Config) -> HashMap<PathBuf, RepoStatus> {
+    filter_compatible(load(), cfg.jj.enabled)
+}
+
+/// Drop cached rows incompatible with the current `jj.enabled` setting.
+pub(crate) fn filter_compatible(
+    mut repos: HashMap<PathBuf, RepoStatus>,
+    jj_enabled: bool,
+) -> HashMap<PathBuf, RepoStatus> {
+    if !jj_enabled {
+        repos.retain(|_, r| {
+            r.vcs.is_git()
+                && r.refs.as_ref().map_or(true, |refs| refs.jj.is_none())
+                && r.work_key.as_ref().map_or(true, |k| k.jj.is_none())
+        });
+    }
+    repos
+}
+
 pub fn save(repos: &[RepoStatus]) -> Result<()> {
     let dir = paths::cache_dir()?;
     std::fs::create_dir_all(&dir).with_context(|| format!("Creating {}", dir.display()))?;
@@ -83,4 +104,27 @@ pub fn clear() -> Result<()> {
         std::fs::remove_file(&path).with_context(|| format!("Removing {}", path.display()))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::VcsKind;
+
+    #[test]
+    fn filter_compatible_drops_jj_entries_when_flag_is_off() {
+        let mut map = HashMap::new();
+        let git_repo = RepoStatus::new(PathBuf::from("/p/g/git"), "g".into(), "git".into());
+        let mut jj_repo = RepoStatus::new(PathBuf::from("/p/g/jj"), "g".into(), "jj".into());
+        jj_repo.vcs = VcsKind::Jj;
+        map.insert(git_repo.root.clone(), git_repo);
+        map.insert(jj_repo.root.clone(), jj_repo);
+
+        let off = filter_compatible(map.clone(), false);
+        assert_eq!(off.len(), 1);
+        assert!(off.contains_key(std::path::Path::new("/p/g/git")));
+
+        let on = filter_compatible(map, true);
+        assert_eq!(on.len(), 2);
+    }
 }

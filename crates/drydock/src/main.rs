@@ -251,7 +251,7 @@ async fn cmd_list(args: ListArgs, roots: &[String]) -> Result<()> {
     let columns = cfg.columns();
 
     let repos: Vec<RepoStatus> = if args.cached {
-        let mut repos: Vec<RepoStatus> = cache::load().into_values().collect();
+        let mut repos: Vec<RepoStatus> = cache::load_for(&cfg).into_values().collect();
         repos.sort_by(|a, b| a.root.cmp(&b.root));
         // The cache carries whatever holds were on these rows when it was
         // written, which is one `drydock hold` out of date the moment one is
@@ -305,7 +305,7 @@ async fn cmd_status(path: Option<String>, json: bool, roots: &[String]) -> Resul
         name,
         vcs,
     };
-    let cached = cache::load();
+    let cached = cache::load_for(&cfg);
     // Forced: one repo asked about by name is worth the scan, and a cached
     // "clean" for a tree the caller just edited is the wrong answer.
     let mut status = probe::probe_one(&discovered, &cfg, cached.get(&root), Tier::Full, true).await;
@@ -502,7 +502,7 @@ async fn cmd_scan_one(
     let cfg = load_config(roots);
     let started = std::time::Instant::now();
     let target = canonical_or_nearest(&paths::expand(path));
-    let mut cache = cache::load();
+    let mut cache = cache::load_for(&cfg);
 
     // What the refresh replaces: rows for the gone path, and every family
     // touched, found again from what's on disk now.
@@ -510,15 +510,17 @@ async fn cmd_scan_one(
     let mut families: Vec<git::Family> = Vec::new();
     if target.exists() {
         let (root, vcs) = find_repo_root(&target, cfg.jj.enabled)
-            .ok_or_else(|| anyhow!("No git repo at or above {}", paths::contract(&target)))?;
-        let family = if vcs.is_jj() {
+            .ok_or_else(|| anyhow!("{}", missing_repo_message(&target, cfg.jj.enabled)))?;
+        let family = if vcs.is_jj() && !root.join(".git").exists() {
             git::Family {
                 origin: root.clone(),
                 members: vec![root],
             }
         } else {
-            git::worktree_family(&root)
-                .ok_or_else(|| anyhow!("{} has no readable .git", paths::contract(&root)))?
+            git::worktree_family(&root).unwrap_or_else(|| git::Family {
+                origin: root.clone(),
+                members: vec![root],
+            })
         };
         families.push(family);
     } else {
@@ -706,7 +708,15 @@ fn resolve_repo(path: Option<String>, jj_enabled: bool) -> Result<(PathBuf, mode
     };
     let start = start.canonicalize().unwrap_or(start);
     find_repo_root(&start, jj_enabled)
-        .ok_or_else(|| anyhow!("No git repo at or above {}", paths::contract(&start)))
+        .ok_or_else(|| anyhow!("{}", missing_repo_message(&start, jj_enabled)))
+}
+
+fn missing_repo_message(path: &Path, jj_enabled: bool) -> String {
+    if jj_enabled {
+        format!("No git or jj repo at or above {}", paths::contract(path))
+    } else {
+        format!("No git repo at or above {}", paths::contract(path))
+    }
 }
 
 /// Probe one repo's refs. Tier 1 only: a hold is about commits and tags, and
@@ -732,7 +742,7 @@ async fn cmd_hold(path: Option<String>, note: Option<String>, roots: &[String]) 
     let (root, _) = resolve_repo(path, cfg.jj.enabled)?;
     let status = probe_refs_only(&cfg, &root).await;
 
-    let Some(sha) = status.head_sha().map(|s| s.to_string()) else {
+    let Some(sha) = status.hold_pin_sha().map(|s| s.to_string()) else {
         return Err(anyhow!("{} has no commits to hold", paths::contract(&root)));
     };
     // Holding a repo with nothing past its tag would place something that can
@@ -820,7 +830,7 @@ struct HeldRepo {
 impl HeldRepo {
     fn active(&self) -> bool {
         match &self.status {
-            Some(status) => self.hold.covers(status.head_sha()),
+            Some(status) => self.hold.covers(status.hold_pin_sha()),
             None => false,
         }
     }
@@ -828,7 +838,7 @@ impl HeldRepo {
     fn state(&self) -> &'static str {
         match &self.status {
             None => "repo is gone",
-            Some(status) if self.hold.covers(status.head_sha()) => "holding",
+            Some(status) if self.hold.covers(status.hold_pin_sha()) => "holding",
             Some(_) => "lifted, HEAD moved",
         }
     }
@@ -885,7 +895,7 @@ async fn cmd_holds(prune: bool, json: bool, roots: &[String]) -> Result<()> {
                 note: h.hold.note.as_deref(),
                 active: h.active(),
                 state: h.state(),
-                head_sha: h.status.as_ref().and_then(|s| s.head_sha()),
+                head_sha: h.status.as_ref().and_then(|s| s.hold_pin_sha()),
             })
             .collect();
         println!("{}", serde_json::to_string_pretty(&rows)?);

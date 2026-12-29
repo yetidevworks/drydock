@@ -104,6 +104,12 @@ pub enum WorkOutcome {
 /// Tier 1 for one repo. On failure the cached values are carried forward, since
 /// a stale row beats a blank one.
 async fn fill_refs(status: &mut RepoStatus, cfg: &Config, cached: Option<&RepoStatus>) -> bool {
+    // Enforce the feature flag defensively so a stale cached row can never
+    // dispatch to jj while `[jj] enabled = false`.
+    if !cfg.jj.enabled && status.vcs.is_jj() {
+        status.vcs = VcsKind::Git;
+    }
+    let cached = cached.filter(|prev| prev.vcs == status.vcs);
     status.refs_probed_at = git::now_unix();
     let result = match status.vcs {
         VcsKind::Git => git::probe_refs(&status.root, cfg).await,
@@ -157,8 +163,17 @@ async fn fill_work(
         return WorkOutcome::Skipped;
     }
 
+    if !cfg.jj.enabled && status.vcs.is_jj() {
+        status.vcs = VcsKind::Git;
+    }
+    let cached = cached.filter(|prev| prev.vcs == status.vcs);
+
     if status.vcs.is_jj() {
-        let key = jj::work_key(&status.root);
+        let key = jj::work_key(&status.root, cfg.jj.snapshot);
+        let prev_stale = cached
+            .and_then(|prev| prev.refs.as_ref())
+            .and_then(|r| r.jj.as_ref())
+            .is_some_and(|j| j.attention.stale_working_copy);
         if !force {
             if let Some(prev) = cached {
                 if prev.work.is_some()
@@ -170,11 +185,6 @@ async fn fill_work(
                     status.work_probed_at = prev.work_probed_at;
                     // Preserve stale_working_copy across cached sweeps because
                     // tier-1 runs with `--ignore-working-copy`.
-                    let prev_stale = prev
-                        .refs
-                        .as_ref()
-                        .and_then(|r| r.jj.as_ref())
-                        .is_some_and(|j| j.attention.stale_working_copy);
                     if let Some(jj_info) = status.refs.as_mut().and_then(|r| r.jj.as_mut()) {
                         jj_info.attention.stale_working_copy = prev_stale;
                     }
@@ -187,6 +197,9 @@ async fn fill_work(
                 status.work = prev.work.clone();
                 status.work_key = prev.work_key.clone();
                 status.work_probed_at = prev.work_probed_at;
+                if let Some(jj_info) = status.refs.as_mut().and_then(|r| r.jj.as_mut()) {
+                    jj_info.attention.stale_working_copy = prev_stale;
+                }
             }
             return WorkOutcome::Skipped;
         }
@@ -194,7 +207,13 @@ async fn fill_work(
         return match jj::probe_work(&status.root, &cfg.status, cfg.jj.snapshot).await {
             Ok((work, stale)) => {
                 status.work = Some(work);
-                status.work_key = Some(key);
+                let stored_key = if cfg.jj.snapshot == crate::config::JjSnapshotMode::Record {
+                    // Record mode advances op_heads during the probe itself.
+                    jj::work_key(&status.root, cfg.jj.snapshot)
+                } else {
+                    key
+                };
+                status.work_key = Some(stored_key);
                 if let Some(jj_info) = status.refs.as_mut().and_then(|r| r.jj.as_mut()) {
                     jj_info.attention.stale_working_copy = stale;
                 }
@@ -520,6 +539,19 @@ pub async fn sweep(
     fetch: Fetch,
     tx: Option<mpsc::UnboundedSender<Event>>,
 ) -> Result<Fleet> {
+    sweep_with_cache(cfg, tier, fetch, None, tx).await
+}
+
+/// Like [`sweep`], but seeds tier-2 reuse from an optional in-memory cache
+/// snapshot so live dashboards do not overwrite watcher updates with older
+/// disk cache entries.
+pub async fn sweep_with_cache(
+    cfg: Arc<Config>,
+    tier: Tier,
+    fetch: Fetch,
+    seed_cache: Option<HashMap<PathBuf, RepoStatus>>,
+    tx: Option<mpsc::UnboundedSender<Event>>,
+) -> Result<Fleet> {
     let started = Instant::now();
     let mut timings = Timings::default();
 
@@ -569,7 +601,10 @@ pub async fn sweep(
         );
     }
 
-    let cached = cache::load();
+    let cached = match seed_cache {
+        Some(map) => cache::filter_compatible(map, cfg.jj.enabled),
+        None => cache::load_for(&cfg),
+    };
     // Read once per sweep rather than once per repo: holds are a handful of
     // lines, and a repo's hold has to be on it before the row is emitted or
     // the dashboard paints "needs release" for a moment first.

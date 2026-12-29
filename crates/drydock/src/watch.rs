@@ -174,9 +174,7 @@ fn is_interesting(path: &Path, prune: &HashSet<String>, jj_enabled: bool) -> boo
             let below_refs: Vec<&str> = below.iter().map(String::as_str).collect();
             match below_refs.as_slice() {
                 [] | ["repo"] | ["repo", "op_heads"] | ["repo", "op_heads", "heads"] => true,
-                ["repo", "op_heads", "heads", file] => {
-                    !file.starts_with('.') && !file.ends_with(".lock")
-                }
+                ["repo", "op_heads", "heads", file] => crate::jj::is_op_head_filename(file),
                 ["working_copy", "checkout"] => true,
                 _ => false,
             }
@@ -513,6 +511,7 @@ mod tests {
             "/p/r/.jj/repo/op_store/operations/1234",
             "/p/r/.jj/repo/index/segments/5678",
             "/p/r/.jj/working_copy/tree_state",
+            "/p/r/.jj/repo/op_heads/heads/lock",
             "/p/r/.jj/repo/op_heads/heads/abc123.lock",
         ] {
             assert!(
@@ -522,7 +521,7 @@ mod tests {
         }
         for interesting in [
             "/p/r/.jj/repo",
-            "/p/r/.jj/repo/op_heads/heads/abc123",
+            "/p/r/.jj/repo/op_heads/heads/0123456789abcdef0123456789abcdef",
             "/p/r/.jj/working_copy/checkout",
             "/p/r/src/main.rs",
             "/p/r/.git/HEAD",

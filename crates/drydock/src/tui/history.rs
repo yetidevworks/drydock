@@ -366,6 +366,10 @@ pub fn panes(area: Rect) -> (Rect, Rect) {
 /// Open the view on the repo under the table's cursor.
 pub fn open(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
     let Some(repo) = app.current() else { return };
+    if repo.vcs.is_jj() {
+        app.notify("History view is not yet enabled for jj repos");
+        return;
+    }
     let mut view = HistoryView::new(repo);
     view.wrap = app.cfg.ui.history_wrap;
     request_log(&mut view, tx);
