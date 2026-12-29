@@ -51,9 +51,9 @@ const WORK_TEMPLATE: &str = concat!(
 /// Includes `tags()` alongside `remote_tags()` because Git uses a flat
 /// `refs/tags/*` namespace: tags fetched via `git clone`/`git fetch` or
 /// imported by `jj git init --colocate` appear only in `tags()` (`@git`) and
-/// never in `remote_tags()`.
-const UNPUSHED_REVSET: &str =
-    "((remote_bookmarks() | tags() | remote_tags())..visible_heads()) ~ @ ~ empty()";
+/// never in `remote_tags()`. Each workspace excludes its own `@` commit id.
+const SHARED_UNPUSHED_REVSET: &str =
+    "((remote_bookmarks() | tags() | remote_tags())..visible_heads()) ~ empty()";
 
 /// Actionable mutable commits: excludes immutable history (such as historical
 /// divergence merged into `trunk()` or stranded on untracked remote branches)
@@ -72,6 +72,11 @@ struct TestJjEnv {
 #[cfg(test)]
 tokio::task_local! {
     static TEST_JJ_ENV: TestJjEnv;
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static SHARED_PROBE_COUNT: std::sync::Arc<std::sync::atomic::AtomicUsize>;
 }
 
 /// Build a `jj` command with standard non-interactive flags.
@@ -244,6 +249,106 @@ pub(crate) fn resolve_repo_dir(root: &Path) -> Result<PathBuf> {
         }
     };
     Ok(path.canonicalize().unwrap_or(path))
+}
+
+/// Return the main workspace root for a secondary jj workspace, or `None` for
+/// the primary workspace itself. Zero subprocesses.
+pub(crate) fn workspace_origin(root: &Path) -> Option<PathBuf> {
+    let entry = root.join(".jj").join("repo");
+    let meta = std::fs::metadata(&entry).ok()?;
+    if meta.is_dir() {
+        return None;
+    }
+    let repo_dir = resolve_repo_dir(root).ok()?;
+    if repo_dir.file_name().is_some_and(|n| n == "repo") {
+        let dot_jj = repo_dir.parent()?;
+        if dot_jj.file_name().is_some_and(|n| n == ".jj") {
+            return dot_jj.parent().map(Path::to_path_buf);
+        }
+    }
+    None
+}
+
+/// Convenience helper for checking current op heads without exposing `read_op_heads`.
+pub(crate) fn current_op_heads(root: &Path) -> Vec<String> {
+    resolve_repo_dir(root)
+        .ok()
+        .map(|d| read_op_heads(&d))
+        .unwrap_or_default()
+}
+
+/// Discover a jj repository's workspace family (origin + all sibling workspaces
+/// on disk sharing the same canonical `.jj/repo`).
+pub fn workspace_family(root: &Path) -> Option<git::Family> {
+    let _repo_dir = resolve_repo_dir(root).ok()?;
+    let origin = workspace_origin(root)
+        .unwrap_or_else(|| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
+
+    let mut cmd = std::process::Command::new("jj");
+    cmd.current_dir(root)
+        .args([
+            "--no-pager",
+            "--color=never",
+            "--config",
+            "ui.log-word-wrap=false",
+            "--config",
+            "snapshot.auto-update-stale=false",
+            "--config",
+            r#"templates.log_node="""#,
+            "--ignore-working-copy",
+            "workspace",
+            "list",
+            "-T",
+            r#"if(root, root.absolute() ++ "\x1e")"#,
+        ])
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null());
+    #[cfg(test)]
+    let _ = TEST_JJ_ENV.try_with(|env| {
+        cmd.env("HOME", &env.home)
+            .env("XDG_CONFIG_HOME", &env.xdg_config_home)
+            .env("JJ_CONFIG", &env.jj_config);
+    });
+
+    let mut members: Vec<PathBuf> = match cmd.output() {
+        Ok(out) if out.status.success() => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            stdout
+                .split('\x1e')
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| {
+                    let p = PathBuf::from(s);
+                    p.join(".jj")
+                        .exists()
+                        .then(|| p.canonicalize().unwrap_or(p))
+                })
+                .collect()
+        }
+        _ => {
+            let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            let mut fallback = vec![origin.clone()];
+            if canonical_root != origin && canonical_root.join(".jj").exists() {
+                fallback.push(canonical_root);
+            }
+            return Some(git::Family {
+                origin,
+                members: fallback,
+            });
+        }
+    };
+
+    members.retain(|p| *p != origin);
+    members.sort();
+    members.dedup();
+    let mut all = Vec::with_capacity(members.len() + 1);
+    if origin.join(".jj").exists() {
+        all.push(origin.clone());
+    }
+    all.extend(members);
+    Some(git::Family {
+        origin,
+        members: all,
+    })
 }
 
 /// Resolve the underlying git directory pointed to by `.jj/repo/store/git_target`.
@@ -518,14 +623,37 @@ fn compute_hold_pin(wc: Option<&ParsedCommitRow>) -> Option<String> {
 }
 
 // ---------------------------------------------------------------------------
-// Tier 1: refs, tags, unpushed, behind, and attention counts
+// Tier 1: shared repo graph state + per-workspace refs
 // ---------------------------------------------------------------------------
 
-pub async fn probe_refs(root: &Path, cfg: &Config) -> Result<RefsInfo> {
+/// Repo-wide commit graph state computed once per canonical `.jj/repo` and
+/// shared across all sibling workspaces during a sweep.
+#[derive(Clone, Debug)]
+pub(crate) struct JjSharedRepo {
+    pub(crate) repo_id: PathBuf,
+    pub(crate) remote_url: Option<String>,
+    pub(crate) fetched_at: Option<i64>,
+    pub(crate) view_op_id: Option<String>,
+    pub(crate) unpushed_commit_ids: HashSet<String>,
+    pub(crate) conflicted_commits: u32,
+    pub(crate) divergent_changes: u32,
+    pub(crate) conflicted_bookmarks: u32,
+    pub(crate) all_tags: Vec<TagInfo>,
+    pub(crate) newest_tag: Option<TagInfo>,
+}
+
+/// Compute repo-wide state once for a canonical jj repository.
+pub(crate) async fn probe_shared_repo(
+    representative_root: &Path,
+    cfg: &Config,
+) -> Result<JjSharedRepo> {
+    #[cfg(test)]
+    let _ = SHARED_PROBE_COUNT.try_with(|c| c.fetch_add(1, std::sync::atomic::Ordering::SeqCst));
+
     ensure_available().await?;
 
-    let repo_id = resolve_repo_dir(root)?;
-    let is_colocated = root.join(".git").exists();
+    let repo_id = resolve_repo_dir(representative_root)?;
+    let is_colocated = representative_root.join(".git").exists();
     let git_dir = resolve_git_dir(&repo_id);
     let remote_url = git_dir
         .as_ref()
@@ -543,9 +671,9 @@ pub async fn probe_refs(root: &Path, cfg: &Config) -> Result<RefsInfo> {
             .as_deref()
             .is_some_and(|g| colocated_git_refs_newer_than_op_heads(&repo_id, g));
 
-    let (head_raw, view_op_id) = if should_import_git {
+    let view_op_id = if should_import_git {
         let output = run_jj_output(
-            root,
+            representative_root,
             &[
                 "--no-integrate-operation",
                 "--config",
@@ -553,48 +681,21 @@ pub async fn probe_refs(root: &Path, cfg: &Config) -> Result<RefsInfo> {
                 "log",
                 "--no-graph",
                 "-r",
-                "@ | @-",
+                "@",
                 "-T",
-                HEAD_TEMPLATE,
+                r#""""#,
             ],
         )
         .await?;
         if output.status.success() {
-            let op_id = parse_uncommitted_op_id(&output.stderr);
-            (String::from_utf8_lossy(&output.stdout).to_string(), op_id)
+            parse_uncommitted_op_id(&output.stderr)
         } else if is_stale_working_copy_error(&String::from_utf8_lossy(&output.stderr)) {
-            let fallback = run_jj(
-                root,
-                &[
-                    "--ignore-working-copy",
-                    "log",
-                    "--no-graph",
-                    "-r",
-                    "@ | @-",
-                    "-T",
-                    HEAD_TEMPLATE,
-                ],
-            )
-            .await?;
-            (fallback, None)
+            None
         } else {
             return Err(anyhow!("{}", format_jj_error(&output.stderr)));
         }
     } else {
-        let raw = run_jj(
-            root,
-            &[
-                "--ignore-working-copy",
-                "log",
-                "--no-graph",
-                "-r",
-                "@ | @-",
-                "-T",
-                HEAD_TEMPLATE,
-            ],
-        )
-        .await?;
-        (raw, None)
+        None
     };
 
     let view_flag: Vec<String> = match &view_op_id {
@@ -607,9 +708,103 @@ pub async fn probe_refs(root: &Path, cfg: &Config) -> Result<RefsInfo> {
         args
     };
 
+    let has_remote = remote_url.is_some();
+    let tag_rev = tag_revset(&cfg.release.tag_pattern);
+    let tag_pattern = cfg.release.tag_pattern.clone();
+
+    let (unpushed_attn_res, bm_conflict_res, tags_res) = tokio::join!(
+        async {
+            if has_remote {
+                let revset = format!(
+                    "({SHARED_UNPUSHED_REVSET}) | (({ACTIONABLE_MUTABLE_REVSET}) & (conflicts() | divergent()))"
+                );
+                let tpl = format!(
+                    r#"if(self.contained_in("{SHARED_UNPUSHED_REVSET}"), "U", "") ++ "\t" ++ if(conflict && self.contained_in("{ACTIONABLE_MUTABLE_REVSET}"), "C", "") ++ "\t" ++ if(divergent && self.contained_in("{ACTIONABLE_MUTABLE_REVSET}"), "D", "") ++ "\t" ++ change_id ++ "\t" ++ commit_id.short(12) ++ "\n""#
+                );
+                let args = with_view(&["log", "--no-graph", "-r", &revset, "-T", &tpl]);
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                run_jj(representative_root, &refs).await
+            } else {
+                let revset = format!("({ACTIONABLE_MUTABLE_REVSET}) & (conflicts() | divergent())");
+                let tpl = r#""\t" ++ if(conflict, "C", "") ++ "\t" ++ if(divergent, "D", "") ++ "\t" ++ change_id ++ "\t" ++ commit_id.short(12) ++ "\n""#;
+                let args = with_view(&["log", "--no-graph", "-r", &revset, "-T", tpl]);
+                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                run_jj(representative_root, &refs).await
+            }
+        },
+        async {
+            let args = with_view(&[
+                "bookmark",
+                "list",
+                "-T",
+                r#"if(conflict, name ++ "\t" ++ remote ++ "\n")"#,
+            ]);
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_jj(representative_root, &refs).await
+        },
+        async {
+            let tpl = r#"tags.map(|t| t.name() ++ "\t" ++ committer.timestamp().utc().format("%s")).join("\n") ++ "\n""#;
+            let args = with_view(&["log", "--no-graph", "-r", &tag_rev, "-T", tpl]);
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            run_jj(representative_root, &refs).await
+        }
+    );
+
+    let unpushed_attn_raw = unpushed_attn_res?;
+    let bm_conflict_raw = bm_conflict_res?;
+    let tags_raw = tags_res?;
+
+    let (unpushed_commit_ids, conflicted_commits, divergent_changes) =
+        parse_shared_unpushed_and_attention(&unpushed_attn_raw, has_remote);
+    let conflicted_bookmarks = parse_conflicted_bookmarks(&bm_conflict_raw);
+    let (all_tags, newest_tag) = parse_all_tags(&tags_raw, &tag_pattern);
+
+    Ok(JjSharedRepo {
+        repo_id,
+        remote_url,
+        fetched_at,
+        view_op_id,
+        unpushed_commit_ids,
+        conflicted_commits,
+        divergent_changes,
+        conflicted_bookmarks,
+        all_tags,
+        newest_tag,
+    })
+}
+
+/// Probe the per-workspace tier-1 state for a single workspace using shared
+/// repo-wide state computed by [`probe_shared_repo`].
+pub(crate) async fn probe_workspace_refs(
+    root: &Path,
+    shared: &JjSharedRepo,
+    cfg: &Config,
+) -> Result<RefsInfo> {
+    let is_colocated = root.join(".git").exists();
+    let worktree_of = workspace_origin(root);
+
+    let view_flag: Vec<String> = match &shared.view_op_id {
+        Some(op) => vec!["--at-op".into(), op.clone()],
+        None => vec!["--ignore-working-copy".into()],
+    };
+    let with_view = |extra: &[&str]| -> Vec<String> {
+        let mut args = view_flag.clone();
+        args.extend(extra.iter().map(|s| (*s).to_string()));
+        args
+    };
+
+    let behind_revset = cfg.jj.behind_revset.trim().to_string();
+    let tag_rev = tag_revset(&cfg.release.tag_pattern);
+    let tag_pattern = cfg.release.tag_pattern.clone();
+
+    let head_args = with_view(&["log", "--no-graph", "-r", "@ | @-", "-T", HEAD_TEMPLATE]);
+    let head_refs: Vec<&str> = head_args.iter().map(String::as_str).collect();
+    let head_raw = run_jj(root, &head_refs).await?;
+
     let rows: Vec<ParsedCommitRow> = head_raw.lines().filter_map(parse_head_row).collect();
     let wc = rows.iter().find(|r| r.is_wc);
     let parents: Vec<&ParsedCommitRow> = rows.iter().filter(|r| !r.is_wc).collect();
+    let wc_commit_id = wc.map(|r| r.commit_id.as_str()).unwrap_or("");
 
     let change_id = wc
         .map(|r| r.change_id.clone())
@@ -658,31 +853,13 @@ pub async fn probe_refs(root: &Path, cfg: &Config) -> Result<RefsInfo> {
         (None, None) => None,
     };
 
-    let has_remote = remote_url.is_some();
-    let behind_revset = cfg.jj.behind_revset.trim().to_string();
-    let tag_rev = tag_revset(&cfg.release.tag_pattern);
-    let tag_pattern = cfg.release.tag_pattern.clone();
+    let unpushed = shared
+        .unpushed_commit_ids
+        .iter()
+        .filter(|id| id.as_str() != wc_commit_id)
+        .count() as u32;
 
-    let (unpushed_attn_res, behind_raw, bm_conflict_res, tags_res) = tokio::join!(
-        async {
-            if has_remote {
-                let revset = format!(
-                    "({UNPUSHED_REVSET}) | (({ACTIONABLE_MUTABLE_REVSET}) & (conflicts() | divergent()))"
-                );
-                let tpl = format!(
-                    r#"if(self.contained_in("{UNPUSHED_REVSET}"), "U", "") ++ "\t" ++ if(conflict && self.contained_in("{ACTIONABLE_MUTABLE_REVSET}"), "C", "") ++ "\t" ++ if(divergent && self.contained_in("{ACTIONABLE_MUTABLE_REVSET}"), "D", "") ++ "\t" ++ change_id ++ "\n""#
-                );
-                let args = with_view(&["log", "--no-graph", "-r", &revset, "-T", &tpl]);
-                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                run_jj(root, &refs).await
-            } else {
-                let revset = format!("({ACTIONABLE_MUTABLE_REVSET}) & (conflicts() | divergent())");
-                let tpl = r#""\t" ++ if(conflict, "C", "") ++ "\t" ++ if(divergent, "D", "") ++ "\t" ++ change_id ++ "\n""#;
-                let args = with_view(&["log", "--no-graph", "-r", &revset, "-T", tpl]);
-                let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                run_jj(root, &refs).await
-            }
-        },
+    let (behind_raw, described_raw) = tokio::join!(
         async {
             if behind_revset.is_empty() {
                 return None;
@@ -695,39 +872,19 @@ pub async fn probe_refs(root: &Path, cfg: &Config) -> Result<RefsInfo> {
             try_jj(root, &refs).await
         },
         async {
-            let args = with_view(&[
-                "bookmark",
-                "list",
-                "-T",
-                r#"if(conflict, name ++ "\t" ++ remote ++ "\n")"#,
-            ]);
-            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-            run_jj(root, &refs).await
-        },
-        async {
-            let escaped_tag_rev = escape_jj_string(&tag_rev);
-            let tpl = format!(
-                r#"tags.map(|t| t.name() ++ "\t" ++ committer.timestamp().utc().format("%s") ++ "\t" ++ if(self.contained_in("heads(::@ & {escaped_tag_rev})"), "H", "")).join("\n") ++ "\n""#
-            );
-            let args = with_view(&["log", "--no-graph", "-r", &tag_rev, "-T", &tpl]);
+            if shared.all_tags.is_empty() {
+                return Ok(String::new());
+            }
+            let revset = format!("heads(::@ & {tag_rev})");
+            let tpl = r#"tags.map(|t| t.name() ++ "\t" ++ committer.timestamp().utc().format("%s")).join("\n") ++ "\n""#;
+            let args = with_view(&["log", "--no-graph", "-r", &revset, "-T", tpl]);
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
             run_jj(root, &refs).await
         }
     );
 
-    // Propagate errors from required queries so failures never masquerade as `clean`.
-    let unpushed_attn_raw = unpushed_attn_res?;
-    let bm_conflict_raw = bm_conflict_res?;
-    let tags_raw = tags_res?;
-
-    let (unpushed, conflicted_commits, divergent_changes) =
-        parse_unpushed_and_attention(&unpushed_attn_raw, has_remote);
-
     let behind = behind_raw.as_deref().and_then(parse_behind);
-
-    let conflicted_bookmarks = parse_conflicted_bookmarks(&bm_conflict_raw);
-
-    let (newest_tag, described_tag) = parse_tags(&tags_raw, &tag_pattern);
+    let (_, described_tag) = parse_all_tags(&described_raw?, &tag_pattern);
 
     // Only evaluate `heads(::@ & <tag_rev>)..@` when a tag is actually reachable:
     // in jj, `empty_set..@` expands to `::@`.
@@ -757,30 +914,30 @@ pub async fn probe_refs(root: &Path, cfg: &Config) -> Result<RefsInfo> {
         last_commit,
         stashes: 0,
         operation: None,
-        newest_tag,
+        newest_tag: shared.newest_tag.clone(),
         described_tag,
         commits_since_tag,
         since_tag_subjects,
         tags_orphaned: false,
         index_mtime: None,
-        fetched_at,
-        remote_url,
+        fetched_at: shared.fetched_at,
+        remote_url: shared.remote_url.clone(),
         changelog: None,
         is_bare: false,
         is_shallow: false,
-        worktree_of: None,
+        worktree_of,
         jj: Some(JjInfo {
             hold_pin,
             unpushed,
             behind,
             attention: JjAttention {
-                conflicted_commits,
-                divergent_changes,
-                conflicted_bookmarks,
+                conflicted_commits: shared.conflicted_commits,
+                divergent_changes: shared.divergent_changes,
+                conflicted_bookmarks: shared.conflicted_bookmarks,
                 stale_working_copy: false,
             },
             is_colocated,
-            repo_id,
+            repo_id: shared.repo_id.clone(),
         }),
     };
 
@@ -791,19 +948,25 @@ pub async fn probe_refs(root: &Path, cfg: &Config) -> Result<RefsInfo> {
     Ok(refs)
 }
 
-fn parse_unpushed_and_attention(raw: &str, has_remote: bool) -> (u32, u32, u32) {
-    let mut unpushed = 0u32;
+pub async fn probe_refs(root: &Path, cfg: &Config) -> Result<RefsInfo> {
+    let shared = probe_shared_repo(root, cfg).await?;
+    probe_workspace_refs(root, &shared, cfg).await
+}
+
+fn parse_shared_unpushed_and_attention(raw: &str, has_remote: bool) -> (HashSet<String>, u32, u32) {
+    let mut unpushed = HashSet::new();
     let mut conflicted_commits = 0u32;
     let mut divergent_ids = HashSet::new();
 
     for line in raw.lines() {
-        let mut fields = line.splitn(4, '\t');
+        let mut fields = line.splitn(5, '\t');
         let u = fields.next().unwrap_or("");
         let c = fields.next().unwrap_or("");
         let d = fields.next().unwrap_or("");
         let change_id = fields.next().unwrap_or("");
-        if has_remote && u == "U" {
-            unpushed += 1;
+        let commit_id = fields.next().unwrap_or("");
+        if has_remote && u == "U" && !commit_id.is_empty() {
+            unpushed.insert(commit_id.to_string());
         }
         if c == "C" {
             conflicted_commits += 1;
@@ -813,6 +976,42 @@ fn parse_unpushed_and_attention(raw: &str, has_remote: bool) -> (u32, u32, u32) 
         }
     }
     (unpushed, conflicted_commits, divergent_ids.len() as u32)
+}
+
+fn parse_all_tags(raw: &str, pattern: &str) -> (Vec<TagInfo>, Option<TagInfo>) {
+    let matcher = git::compile_tag_pattern(pattern);
+    let mut all_tags: Vec<TagInfo> = Vec::new();
+    let mut seen = HashSet::new();
+
+    for line in raw.lines() {
+        let line = line.trim_end();
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.splitn(2, '\t');
+        let name = fields.next().unwrap_or("");
+        let at: i64 = fields.next().unwrap_or("0").parse().unwrap_or(0);
+        if name.is_empty() {
+            continue;
+        }
+        if let Some(m) = &matcher {
+            if !m.is_match(name) {
+                continue;
+            }
+        }
+        if seen.insert(name.to_string()) {
+            all_tags.push(TagInfo {
+                name: name.to_string(),
+                at,
+            });
+        }
+    }
+
+    let newest = all_tags
+        .iter()
+        .max_by(|a, b| a.at.cmp(&b.at).then_with(|| a.name.cmp(&b.name)))
+        .cloned();
+    (all_tags, newest)
 }
 
 fn parse_behind(raw: &str) -> Option<u32> {
@@ -836,51 +1035,6 @@ fn parse_conflicted_bookmarks(raw: &str) -> u32 {
         }
     }
     seen.len() as u32
-}
-
-fn parse_tags(raw: &str, pattern: &str) -> (Option<TagInfo>, Option<TagInfo>) {
-    let matcher = git::compile_tag_pattern(pattern);
-    let mut all_tags: Vec<(TagInfo, bool)> = Vec::new();
-    let mut seen = HashSet::new();
-
-    for line in raw.lines() {
-        let line = line.trim_end();
-        if line.is_empty() {
-            continue;
-        }
-        let mut fields = line.splitn(3, '\t');
-        let name = fields.next().unwrap_or("");
-        let at: i64 = fields.next().unwrap_or("0").parse().unwrap_or(0);
-        let is_head = fields.next().unwrap_or("") == "H";
-        if name.is_empty() {
-            continue;
-        }
-        if let Some(m) = &matcher {
-            if !m.is_match(name) {
-                continue;
-            }
-        }
-        if seen.insert(name.to_string()) {
-            all_tags.push((
-                TagInfo {
-                    name: name.to_string(),
-                    at,
-                },
-                is_head,
-            ));
-        }
-    }
-
-    let newest = all_tags
-        .iter()
-        .max_by(|(a, _), (b, _)| a.at.cmp(&b.at).then_with(|| a.name.cmp(&b.name)))
-        .map(|(t, _)| t.clone());
-    let described = all_tags
-        .iter()
-        .filter(|(_, is_head)| *is_head)
-        .max_by(|(a, _), (b, _)| a.at.cmp(&b.at).then_with(|| a.name.cmp(&b.name)))
-        .map(|(t, _)| t.clone());
-    (newest, described)
 }
 
 // ---------------------------------------------------------------------------
@@ -1175,22 +1329,24 @@ Done importing changes from the underlying Git repo.\n";
 
     #[test]
     fn parse_tags_filters_non_matching_tags_on_same_commit() {
-        let raw = "latest\t200\tH\nv1.2.3\t200\tH\nv1.0.0\t100\t\n";
-        let (newest, described) = parse_tags(raw, "*[0-9]*");
+        let raw = "latest\t200\nv1.2.3\t200\nv1.0.0\t100\n";
+        let (all, newest) = parse_all_tags(raw, "*[0-9]*");
+        assert_eq!(all.len(), 2);
         assert_eq!(newest.as_ref().map(|t| t.name.as_str()), Some("v1.2.3"));
-        assert_eq!(described.as_ref().map(|t| t.name.as_str()), Some("v1.2.3"));
     }
 
     #[test]
     fn parse_unpushed_deduplicates_divergent_change_ids() {
-        let raw = "U\t\tD\tabcd\nU\tC\tD\tabcd\n\t\tD\tefgh\n";
-        let (unpushed, conflicted, divergent) = parse_unpushed_and_attention(raw, true);
-        assert_eq!(unpushed, 2);
+        let raw = "U\t\tD\tabcd\tc1\nU\tC\tD\tabcd\tc2\n\t\tD\tefgh\tc3\n";
+        let (unpushed, conflicted, divergent) = parse_shared_unpushed_and_attention(raw, true);
+        assert_eq!(unpushed.len(), 2);
+        assert!(unpushed.contains("c1"));
+        assert!(unpushed.contains("c2"));
         assert_eq!(conflicted, 1);
         assert_eq!(divergent, 2);
 
-        let (unpushed_no_remote, _, _) = parse_unpushed_and_attention(raw, false);
-        assert_eq!(unpushed_no_remote, 0);
+        let (unpushed_no_remote, _, _) = parse_shared_unpushed_and_attention(raw, false);
+        assert!(unpushed_no_remote.is_empty());
     }
 
     #[test]
@@ -1927,6 +2083,95 @@ auto-update-stale = true
                 1
             );
             assert_eq!(flagged.state_label(), "divergent");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn multi_workspace_family_and_shared_graph_probing() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path(), "");
+        let counter = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        with_test_env(&env, || async {
+            SHARED_PROBE_COUNT
+                .scope(counter.clone(), async {
+                    let remote = dir.path().join("remote.git");
+                    std::fs::create_dir_all(&remote).unwrap();
+                    run_git_test(&remote, &["init", "--bare", "-b", "main"]);
+
+                    let main = dir.path().join("g").join("main");
+                    let ws2 = dir.path().join("g").join("ws2");
+                    std::fs::create_dir_all(&main).unwrap();
+                    run_jj_test(&main, &env, &["git", "init", "--no-colocate"]);
+                    run_jj_test(
+                        &main,
+                        &env,
+                        &["git", "remote", "add", "origin", remote.to_str().unwrap()],
+                    );
+                    std::fs::write(main.join("a.txt"), "v1\n").unwrap();
+                    run_jj_test(&main, &env, &["describe", "-m", "init"]);
+                    run_jj_test(&main, &env, &["bookmark", "create", "main", "-r", "@"]);
+                    run_jj_test(&main, &env, &["git", "push", "--bookmark", "main"]);
+
+                    run_jj_test(&main, &env, &["workspace", "add", ws2.to_str().unwrap()]);
+                    // Give ws2 an unsaved edit while main stays clean.
+                    std::fs::write(ws2.join("ws2.txt"), "work\n").unwrap();
+
+                    let main_c = main.canonicalize().unwrap();
+                    let ws2_c = ws2.canonicalize().unwrap();
+
+                    assert_eq!(workspace_origin(&main_c), None);
+                    assert_eq!(workspace_origin(&ws2_c), Some(main_c.clone()));
+
+                    let fam_from_main = workspace_family(&main_c).unwrap();
+                    let fam_from_ws2 = workspace_family(&ws2_c).unwrap();
+                    assert_eq!(fam_from_main, fam_from_ws2);
+                    assert_eq!(fam_from_main.origin, main_c);
+                    assert_eq!(fam_from_main.members, vec![main_c.clone(), ws2_c.clone()]);
+
+                    let cfg = std::sync::Arc::new(jj_cfg(dir.path(), JjSnapshotMode::Unrecorded));
+                    let (found, _) = crate::discover::discover(&cfg).unwrap();
+                    assert_eq!(found.len(), 2);
+
+                    let mut timings = crate::probe::Timings::default();
+                    let statuses = crate::probe::sweep_repos(
+                        cfg.clone(),
+                        found,
+                        std::collections::HashMap::new(),
+                        std::sync::Arc::new(crate::hold::Holds::default()),
+                        crate::probe::Tier::Full,
+                        &None,
+                        &mut timings,
+                    )
+                    .await;
+                    assert_eq!(statuses.len(), 2);
+
+                    let main_st = statuses.iter().find(|s| s.root == main_c).unwrap();
+                    let ws2_st = statuses.iter().find(|s| s.root == ws2_c).unwrap();
+                    assert_eq!(main_st.display_name(), "main");
+                    assert_eq!(ws2_st.display_name(), "main ↳ ws2");
+                    assert_eq!(main_st.state_label(), "clean");
+                    assert_eq!(ws2_st.state_label(), "dirty");
+                    assert_eq!(
+                        main_st.refs.as_ref().unwrap().jj.as_ref().unwrap().repo_id,
+                        ws2_st.refs.as_ref().unwrap().jj.as_ref().unwrap().repo_id
+                    );
+
+                    // Verify shared graph computation runs once across both workspaces.
+                    let shared = probe_shared_repo(&main_c, &cfg).await.unwrap();
+                    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+                    let r_main = probe_workspace_refs(&main_c, &shared, &cfg).await.unwrap();
+                    let r_ws2 = probe_workspace_refs(&ws2_c, &shared, &cfg).await.unwrap();
+                    assert_eq!(r_main.worktree_of, None);
+                    assert_eq!(r_ws2.worktree_of, Some(main_c.clone()));
+                    assert_eq!(counter.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+                    // Forgetting ws2 drops it from workspace_family.
+                    run_jj_test(&main, &env, &["workspace", "forget", "ws2"]);
+                    let after = workspace_family(&main_c).unwrap();
+                    assert_eq!(after.members, vec![main_c]);
+                })
+                .await
         })
         .await;
     }

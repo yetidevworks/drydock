@@ -511,11 +511,21 @@ async fn cmd_scan_one(
     if target.exists() {
         let (root, vcs) = find_repo_root(&target, cfg.jj.enabled)
             .ok_or_else(|| anyhow!("{}", missing_repo_message(&target, cfg.jj.enabled)))?;
-        let family = if vcs.is_jj() && !root.join(".git").exists() {
-            git::Family {
+        let family = if vcs.is_jj() {
+            let mut fam = jj::workspace_family(&root).unwrap_or_else(|| git::Family {
                 origin: root.clone(),
-                members: vec![root],
+                members: vec![root.clone()],
+            });
+            if root.join(".git").exists() {
+                if let Some(git_fam) = git::worktree_family(&root) {
+                    for member in git_fam.members {
+                        if !fam.members.contains(&member) {
+                            fam.members.push(member);
+                        }
+                    }
+                }
             }
+            fam
         } else {
             git::worktree_family(&root).unwrap_or_else(|| git::Family {
                 origin: root.clone(),
@@ -537,7 +547,12 @@ async fn cmd_scan_one(
         }
         for root in gone {
             let status = cache.remove(&root).expect("listed from the cache");
-            if let Some(family) = status.worktree_of().and_then(git::worktree_family) {
+            let family = if status.vcs.is_jj() {
+                status.worktree_of().and_then(jj::workspace_family)
+            } else {
+                status.worktree_of().and_then(git::worktree_family)
+            };
+            if let Some(family) = family {
                 if !families.contains(&family) {
                     families.push(family);
                 }

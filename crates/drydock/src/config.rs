@@ -290,6 +290,12 @@ pub struct UiConfig {
     pub editor_command: Vec<String>,
     /// Command used by the git client key, `t` unless `[keys]` moves it.
     pub git_client_command: Vec<String>,
+    /// Optional command used by the client key (`t` unless `[keys]` moves it)
+    /// on `jj` repos, e.g. `["jjui", "{path}"]`. Unset by default so existing
+    /// configs stay unchanged; colocated `jj` repos fall back to
+    /// `git_client_command` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jj_client_command: Option<Vec<String>>,
     /// Command used by the terminal key, `T` unless `[keys]` moves it, and by
     /// `ctrl-o`.
     pub terminal_command: Vec<String>,
@@ -321,6 +327,7 @@ impl Default for UiConfig {
             default_since: String::new(),
             editor_command: vec!["zed".into(), "{path}".into()],
             git_client_command: vec!["open".into(), "-a".into(), "Tower".into(), "{path}".into()],
+            jj_client_command: None,
             terminal_command: vec![
                 "open".into(),
                 "-a".into(),
@@ -694,6 +701,21 @@ mod tests {
         assert_eq!(cfg.jj.snapshot, JjSnapshotMode::Unrecorded);
         assert!(!cfg.jj.fetch_fleet);
         assert_eq!(cfg.jj.behind_revset, "trunk()");
+    }
+
+    #[test]
+    fn jj_client_command_omitted_when_unset_and_round_trips() {
+        let body = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!body.contains("jj_client_command"), "{body}");
+
+        let input = "[ui]\njj_client_command = [\"jjui\", \"{path}\"]\n";
+        let cfg: Config = toml::from_str(input).unwrap();
+        assert_eq!(
+            cfg.ui.jj_client_command,
+            Some(vec!["jjui".to_string(), "{path}".to_string()])
+        );
+        let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.ui.jj_client_command, cfg.ui.jj_client_command);
     }
 
     #[test]

@@ -917,6 +917,51 @@ fn reprobe_paths(app: &mut App, paths: Vec<PathBuf>, tx: &mpsc::UnboundedSender<
     let mut gone: Vec<PathBuf> = Vec::new();
     for path in &paths {
         add(app, &mut targets, path);
+
+        // For jj repos, reconcile sibling workspaces and refresh all known
+        // workspaces sharing the canonical `.jj/repo` when op_heads moved.
+        if app.cfg.jj.enabled && path.join(".jj").exists() {
+            if let Ok(repo_id) = crate::jj::resolve_repo_dir(path) {
+                let current_heads = crate::jj::current_op_heads(path);
+                let prev_heads = app.by_root.get(path).and_then(|&idx| {
+                    app.repos[idx]
+                        .work_key
+                        .as_ref()
+                        .and_then(|k| k.jj.as_ref())
+                        .map(|jk| &jk.op_heads)
+                });
+                let heads_changed = prev_heads != Some(&current_heads);
+                if heads_changed {
+                    if let Some(family) = crate::jj::workspace_family(path) {
+                        for repo in &app.repos {
+                            let shares_repo = repo
+                                .refs
+                                .as_ref()
+                                .and_then(|r| r.jj.as_ref())
+                                .is_some_and(|j| j.repo_id == repo_id);
+                            if shares_repo && !family.members.contains(&repo.root) {
+                                gone.push(repo.root.clone());
+                            }
+                        }
+                        for member in &family.members {
+                            add(app, &mut targets, member);
+                        }
+                    } else {
+                        for repo in &app.repos {
+                            let shares_repo = repo
+                                .refs
+                                .as_ref()
+                                .and_then(|r| r.jj.as_ref())
+                                .is_some_and(|j| j.repo_id == repo_id);
+                            if shares_repo {
+                                add(app, &mut targets, &repo.root);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Non-colocated jj repos have no git worktree list to reconcile.
         if !path.join(".git").exists() {
             continue;
@@ -1768,17 +1813,35 @@ fn open_editor(app: &mut App) {
     spawn_command(app, &template, &path, "editor");
 }
 
+fn resolve_client_command<'a>(
+    cfg: &'a Config,
+    repo: &RepoStatus,
+) -> Result<(&'a [String], &'static str), &'static str> {
+    if repo.vcs.is_jj() {
+        if let Some(cmd) = cfg.ui.jj_client_command.as_deref() {
+            return Ok((cmd, "jj client"));
+        }
+        if repo.is_colocated_jj() {
+            return Ok((cfg.ui.git_client_command.as_slice(), "git client"));
+        }
+        return Err("No jj client configured for non-colocated repos (set [ui] jj_client_command)");
+    }
+    Ok((cfg.ui.git_client_command.as_slice(), "git client"))
+}
+
 fn open_git_client(app: &mut App) {
     let Some(repo) = handoff_repo(app) else {
         return;
     };
-    if repo.vcs.is_jj() && !repo.is_colocated_jj() {
-        app.notify("Git client is unavailable for non-colocated jj repos");
-        return;
-    }
+    let (template, what) = match resolve_client_command(&app.cfg, repo) {
+        Ok((cmd, label)) => (cmd.to_vec(), label),
+        Err(msg) => {
+            app.notify(msg);
+            return;
+        }
+    };
     let path = repo.root.clone();
-    let template = app.cfg.ui.git_client_command.clone();
-    spawn_command(app, &template, &path, "git client");
+    spawn_command(app, &template, &path, what);
 }
 
 fn open_terminal(app: &mut App) {
@@ -2520,12 +2583,12 @@ mod tests {
             app.active_message()
         );
 
-        // `t` on non-colocated jj repo refuses cleanly.
+        // `t` on non-colocated jj repo refuses cleanly when jj_client_command is unset.
         open_git_client(&mut app);
         assert!(
             app.active_message()
                 .unwrap_or_default()
-                .contains("non-colocated jj repos"),
+                .contains("jj_client_command"),
             "{:?}",
             app.active_message()
         );
@@ -2540,6 +2603,79 @@ mod tests {
                 .contains("History view is not yet enabled for jj repos"),
             "{:?}",
             app.active_message()
+        );
+    }
+
+    #[test]
+    fn resolve_client_command_covers_git_and_jj_combinations() {
+        let mut cfg = Config::default();
+        let mut git_repo = RepoStatus::new(PathBuf::from("/p/g/git"), "g".into(), "git".into());
+        git_repo.vcs = crate::model::VcsKind::Git;
+
+        let make_jj = |is_colocated: bool| {
+            let mut r = RepoStatus::new(PathBuf::from("/p/g/jj"), "g".into(), "jj".into());
+            r.vcs = crate::model::VcsKind::Jj;
+            r.refs = Some(crate::model::RefsInfo {
+                head: crate::model::Head::Jj {
+                    change_id: "abcdefgh".into(),
+                    bookmarks: Vec::new(),
+                },
+                branches: Vec::new(),
+                last_commit: None,
+                stashes: 0,
+                operation: None,
+                newest_tag: None,
+                described_tag: None,
+                commits_since_tag: None,
+                since_tag_subjects: Vec::new(),
+                tags_orphaned: false,
+                index_mtime: None,
+                fetched_at: None,
+                remote_url: None,
+                changelog: None,
+                is_bare: false,
+                is_shallow: false,
+                worktree_of: None,
+                jj: Some(crate::model::JjInfo {
+                    hold_pin: None,
+                    unpushed: 0,
+                    behind: None,
+                    attention: crate::model::JjAttention::default(),
+                    is_colocated,
+                    repo_id: PathBuf::from("/p/g/jj/.jj/repo"),
+                }),
+            });
+            r
+        };
+        let co_jj = make_jj(true);
+        let nc_jj = make_jj(false);
+
+        // Unset jj_client_command: git and colocated jj use git_client_command; non-colocated errors.
+        assert_eq!(
+            resolve_client_command(&cfg, &git_repo).unwrap().1,
+            "git client"
+        );
+        assert_eq!(
+            resolve_client_command(&cfg, &co_jj).unwrap().1,
+            "git client"
+        );
+        assert!(resolve_client_command(&cfg, &nc_jj)
+            .unwrap_err()
+            .contains("jj_client_command"));
+
+        // With jj_client_command set: both colocated and non-colocated jj use jj_client_command.
+        cfg.ui.jj_client_command = Some(vec!["jjui".into(), "{path}".into()]);
+        assert_eq!(
+            resolve_client_command(&cfg, &git_repo).unwrap().1,
+            "git client"
+        );
+        assert_eq!(
+            resolve_client_command(&cfg, &co_jj).unwrap(),
+            (cfg.ui.jj_client_command.as_deref().unwrap(), "jj client")
+        );
+        assert_eq!(
+            resolve_client_command(&cfg, &nc_jj).unwrap(),
+            (cfg.ui.jj_client_command.as_deref().unwrap(), "jj client")
         );
     }
 

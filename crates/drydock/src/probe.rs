@@ -101,9 +101,15 @@ pub enum WorkOutcome {
     Skipped,
 }
 
-/// Tier 1 for one repo. On failure the cached values are carried forward, since
-/// a stale row beats a blank one.
-async fn fill_refs(status: &mut RepoStatus, cfg: &Config, cached: Option<&RepoStatus>) -> bool {
+/// Tier 1 for one repo using a precomputed shared jj repo snapshot when
+/// available. On failure the cached values are carried forward, since a stale
+/// row beats a blank one.
+async fn fill_refs_with_shared(
+    status: &mut RepoStatus,
+    cfg: &Config,
+    cached: Option<&RepoStatus>,
+    shared: Option<&Result<jj::JjSharedRepo, String>>,
+) -> bool {
     // Enforce the feature flag defensively so a stale cached row can never
     // dispatch to jj while `[jj] enabled = false`.
     if !cfg.jj.enabled && status.vcs.is_jj() {
@@ -113,7 +119,11 @@ async fn fill_refs(status: &mut RepoStatus, cfg: &Config, cached: Option<&RepoSt
     status.refs_probed_at = git::now_unix();
     let result = match status.vcs {
         VcsKind::Git => git::probe_refs(&status.root, cfg).await,
-        VcsKind::Jj => jj::probe_refs(&status.root, cfg).await,
+        VcsKind::Jj => match shared {
+            Some(Ok(s)) => jj::probe_workspace_refs(&status.root, s, cfg).await,
+            Some(Err(msg)) => Err(anyhow::anyhow!("{msg}")),
+            None => jj::probe_refs(&status.root, cfg).await,
+        },
     };
     match result {
         Ok(refs) => {
@@ -131,6 +141,10 @@ async fn fill_refs(status: &mut RepoStatus, cfg: &Config, cached: Option<&RepoSt
             false
         }
     }
+}
+
+async fn fill_refs(status: &mut RepoStatus, cfg: &Config, cached: Option<&RepoStatus>) -> bool {
+    fill_refs_with_shared(status, cfg, cached, None).await
 }
 
 /// Cached counts go stale even when the key still matches: editing a tracked
@@ -672,7 +686,22 @@ pub async fn sweep_repos(
     let started = Instant::now();
 
     let mut set: JoinSet<RepoStatus> = JoinSet::new();
+
+    // Partition valid jj workspaces by canonical `.jj/repo` so repo-wide graph
+    // queries run once per repository and fan out across sibling workspaces.
+    let mut jj_groups: HashMap<PathBuf, Vec<Discovered>> = HashMap::new();
+    let mut singles: Vec<Discovered> = Vec::new();
     for d in items {
+        if cfg.jj.enabled && d.vcs.is_jj() {
+            if let Ok(repo_id) = jj::resolve_repo_dir(&d.root) {
+                jj_groups.entry(repo_id).or_default().push(d);
+                continue;
+            }
+        }
+        singles.push(d);
+    }
+
+    for d in singles {
         let cfg = cfg.clone();
         let cached = cached.clone();
         let refs_sem = refs_sem.clone();
@@ -715,6 +744,71 @@ pub async fn sweep_repos(
             emit(&tx, Event::Work(Box::new(status.clone())));
             status
         });
+    }
+
+    for (_repo_id, mut group) in jj_groups {
+        // Prefer the main workspace as representative so colocated git refs are
+        // checked from the primary checkout when available.
+        group.sort_by_key(|d| jj::workspace_origin(&d.root).is_some());
+        let rep_root = group[0].root.clone();
+        let cfg_shared = cfg.clone();
+        let refs_sem_shared = refs_sem.clone();
+        let shared = Arc::new(tokio::sync::OnceCell::<Result<jj::JjSharedRepo, String>>::new());
+
+        for d in group {
+            let cfg = cfg.clone();
+            let cfg_shared = cfg_shared.clone();
+            let rep_root = rep_root.clone();
+            let shared = shared.clone();
+            let refs_sem_shared = refs_sem_shared.clone();
+            let cached = cached.clone();
+            let refs_sem = refs_sem.clone();
+            let work_sem = work_sem.clone();
+            let visibility_sem = visibility_sem.clone();
+            let refs_ms = refs_ms.clone();
+            let scanned = scanned.clone();
+            let from_cache = from_cache.clone();
+            let holds = holds.clone();
+            let tx = tx.clone();
+
+            set.spawn(async move {
+                let shared_res = shared
+                    .get_or_init(|| async {
+                        let _permit = refs_sem_shared.acquire().await;
+                        jj::probe_shared_repo(&rep_root, &cfg_shared)
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    })
+                    .await;
+
+                let previous = cached.get(&d.root);
+                let mut status = RepoStatus::new(d.root.clone(), d.group.clone(), d.name.clone());
+                status.vcs = d.vcs;
+                status.hold = holds.get(&d.root).cloned();
+
+                let ok = {
+                    let _permit = refs_sem.acquire().await;
+                    fill_refs_with_shared(&mut status, &cfg, previous, Some(shared_res)).await
+                };
+                refs_ms.fetch_max(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                emit(&tx, Event::Refs(Box::new(status.clone())));
+
+                if ok {
+                    match fill_work(&mut status, &cfg, previous, tier, false, &work_sem).await {
+                        WorkOutcome::Scanned => {
+                            scanned.fetch_add(1, Ordering::Relaxed);
+                        }
+                        WorkOutcome::Cached => {
+                            from_cache.fetch_add(1, Ordering::Relaxed);
+                        }
+                        WorkOutcome::Skipped => {}
+                    }
+                }
+                fill_visibility(&mut status, &cfg, previous, &visibility_sem).await;
+                emit(&tx, Event::Work(Box::new(status.clone())));
+                status
+            });
+        }
     }
 
     let mut out = Vec::with_capacity(set.len());
