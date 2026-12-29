@@ -86,20 +86,21 @@ tokio::task_local! {
 /// parsing or trigger unexpected working-copy updates (`ui.log-word-wrap`,
 /// `snapshot.auto-update-stale`, and `templates.log_node` which otherwise
 /// evaluates `immutable()` even under `--no-graph`).
-fn jj_command(root: &Path, args: &[&str]) -> Command {
+fn jj_command_with_node(root: &Path, args: &[&str], log_node: Option<&str>) -> Command {
     let mut cmd = Command::new("jj");
-    cmd.current_dir(root)
-        .args([
-            "--no-pager",
-            "--color=never",
-            "--config",
-            "ui.log-word-wrap=false",
-            "--config",
-            "snapshot.auto-update-stale=false",
-            "--config",
-            r#"templates.log_node="""#,
-        ])
-        .args(args)
+    cmd.current_dir(root).args([
+        "--no-pager",
+        "--color=never",
+        "--config",
+        "ui.log-word-wrap=false",
+        "--config",
+        "snapshot.auto-update-stale=false",
+    ]);
+    if let Some(node) = log_node {
+        cmd.arg("--config")
+            .arg(format!("templates.log_node={node}"));
+    }
+    cmd.args(args)
         .env("LC_ALL", "C")
         .stdin(std::process::Stdio::null())
         .kill_on_drop(true);
@@ -110,6 +111,10 @@ fn jj_command(root: &Path, args: &[&str]) -> Command {
             .env("JJ_CONFIG", &env.jj_config);
     });
     cmd
+}
+
+fn jj_command(root: &Path, args: &[&str]) -> Command {
+    jj_command_with_node(root, args, Some(r#""""#))
 }
 
 /// Format a concise `jj` failure message with stderr leading so long template
@@ -144,6 +149,56 @@ async fn run_jj(root: &Path, args: &[&str]) -> Result<String> {
 
 async fn try_jj(root: &Path, args: &[&str]) -> Option<String> {
     run_jj(root, args).await.ok()
+}
+
+/// Like [`run_jj`], but stops reading stdout after `cap` bytes and reports
+/// whether output was truncated. Truncated output is trimmed back to the last
+/// complete line.
+async fn run_jj_capped(root: &Path, args: &[&str], cap: usize) -> Result<(String, bool)> {
+    use tokio::io::AsyncReadExt;
+
+    let mut cmd = jj_command(root, args);
+    cmd.stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = cmd.spawn().context("Running jj")?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("jj gave no output"))?;
+
+    let mut buf = Vec::new();
+    tokio::time::timeout(
+        JJ_TIMEOUT,
+        (&mut stdout).take(cap as u64 + 1).read_to_end(&mut buf),
+    )
+    .await
+    .map_err(|_| anyhow!("jj command timed out"))?
+    .context("Reading jj output")?;
+
+    if buf.len() > cap {
+        let _ = child.kill().await;
+        buf.truncate(cap);
+        if let Some(end) = buf.iter().rposition(|b| *b == b'\n') {
+            buf.truncate(end + 1);
+        }
+        return Ok((String::from_utf8_lossy(&buf).to_string(), true));
+    }
+
+    drop(stdout);
+    let output = tokio::time::timeout(JJ_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| anyhow!("jj command timed out"))??;
+    if !output.status.success() {
+        return Err(anyhow!("{}", format_jj_error(&output.stderr)));
+    }
+    Ok((String::from_utf8_lossy(&buf).to_string(), false))
+}
+
+/// Quick remote URL lookup for a jj repository without spawning `jj`.
+pub(crate) fn quick_remote_url(root: &Path) -> Option<String> {
+    let repo_dir = resolve_repo_dir(root).ok()?;
+    let git_dir = resolve_git_dir(&repo_dir)?;
+    git::scan_git_config_file(&git_dir.join("config")).remote_url
 }
 
 /// Parse a `jj --version` string like `"jj 0.48.0"` or `"jj 0.48.0-dev+abc"`.
@@ -1100,6 +1155,508 @@ fn parse_conflicted_bookmarks(raw: &str) -> u32 {
         }
     }
     seen.len() as u32
+}
+
+// ---------------------------------------------------------------------------
+// History & diff quick view
+// ---------------------------------------------------------------------------
+
+const ROOT_FULL_ID: &str = "0000000000000000000000000000000000000000";
+
+/// Safe graph node template for `jj log` that emits Unicode glyphs without
+/// evaluating `immutable()` directly (so repos with a broken `trunk()` alias
+/// still render cleanly).
+const HISTORY_LOG_NODE: &str = r#"if(self && current_working_copy, "@", if(self && conflict, "×", if(self && self.contained_in("::present(immutable_heads())"), "◆", "○")))"#;
+
+const HISTORY_LOG_TEMPLATE: &str = concat!(
+    r#""\x02" ++ "#,
+    r#"commit_id ++ "\x1f" ++ "#,
+    r#"change_id.shortest(8) ++ "\x1f" ++ "#,
+    r#"author.name() ++ "\x1f" ++ "#,
+    r#"author.timestamp().utc().format("%s") ++ "\x1f" ++ "#,
+    r#"parents.map(|p| p.commit_id()).join(" ") ++ "\x1f" ++ "#,
+    r#"if(current_working_copy, "@", "") ++ "\x1f" ++ "#,
+    r#"local_bookmarks.map(|b| b.name()).join("\x1d") ++ "\x1f" ++ "#,
+    r#"remote_bookmarks.filter(|b| b.remote() != "git").map(|b| b.name() ++ "@" ++ b.remote()).join("\x1d") ++ "\x1f" ++ "#,
+    r#"tags.map(|t| t.name()).join("\x1d") ++ "\x1f" ++ "#,
+    r#"description.first_line() ++ "\n""#,
+);
+
+const COMMIT_DETAIL_TEMPLATE: &str = concat!(
+    r#"commit_id ++ "\x1f" ++ "#,
+    r#"change_id.shortest(8) ++ "\x1f" ++ "#,
+    r#"parents.map(|p| p.commit_id()).join(" ") ++ "\x1f" ++ "#,
+    r#"author.name() ++ "\x1f" ++ "#,
+    r#"author.email() ++ "\x1f" ++ "#,
+    r#"author.timestamp().local().format("%Y-%m-%d %H:%M") ++ "\x1f" ++ "#,
+    r#"author.timestamp().utc().format("%s") ++ "\x1f" ++ "#,
+    r#"committer.name() ++ "\x1f" ++ "#,
+    r#"committer.email() ++ "\x1f" ++ "#,
+    r#"committer.timestamp().local().format("%Y-%m-%d %H:%M") ++ "\x1f" ++ "#,
+    r#"if(current_working_copy, "@", "") ++ "\x1f" ++ "#,
+    r#"local_bookmarks.map(|b| b.name()).join("\x1d") ++ "\x1f" ++ "#,
+    r#"remote_bookmarks.filter(|b| b.remote() != "git").map(|b| b.name() ++ "@" ++ b.remote()).join("\x1d") ++ "\x1f" ++ "#,
+    r#"tags.map(|t| t.name()).join("\x1d") ++ "\x1f" ++ "#,
+    r#"description ++ "\x1e" ++ "#,
+    r#"diff.files().map(|e| e.status_char() ++ "\x1f" ++ e.source().path().display() ++ "\x1f" ++ e.target().path().display() ++ "\x1d").join("") ++ "\x1e" ++ "#,
+    r#"diff.stat().files().map(|f| f.path().display() ++ "\x1f" ++ f.lines_added() ++ "\x1f" ++ f.lines_removed() ++ "\x1d").join("")"#,
+);
+
+const UNCOMMITTED_DETAIL_TEMPLATE: &str = concat!(
+    r#"diff.files().map(|e| e.status_char() ++ "\x1f" ++ e.source().path().display() ++ "\x1f" ++ e.target().path().display() ++ "\x1d").join("") ++ "\x1e" ++ "#,
+    r#"diff.stat().files().map(|f| f.path().display() ++ "\x1f" ++ f.lines_added() ++ "\x1f" ++ f.lines_removed() ++ "\x1d").join("")"#,
+);
+
+fn parse_jj_commit_refs(
+    wc_flag: &str,
+    local_bms: &str,
+    remote_bms: &str,
+    tags: &str,
+) -> Vec<crate::commits::RefLabel> {
+    use crate::commits::{RefKind, RefLabel};
+
+    let mut out = Vec::new();
+    if wc_flag == "@" {
+        out.push(RefLabel {
+            name: "@".into(),
+            kind: RefKind::Head,
+        });
+    }
+    for name in local_bms.split('\x1d').filter(|s| !s.is_empty()) {
+        out.push(RefLabel {
+            name: name.to_string(),
+            kind: RefKind::Local,
+        });
+    }
+    for name in remote_bms.split('\x1d').filter(|s| !s.is_empty()) {
+        out.push(RefLabel {
+            name: name.to_string(),
+            kind: RefKind::Remote,
+        });
+    }
+    for name in tags.split('\x1d').filter(|s| !s.is_empty()) {
+        out.push(RefLabel {
+            name: name.to_string(),
+            kind: RefKind::Tag,
+        });
+    }
+    out
+}
+
+fn is_root_id(id: &str) -> bool {
+    id == ROOT_FULL_ID || id == ROOT_SHORT_ID || (!id.is_empty() && id.bytes().all(|b| b == b'0'))
+}
+
+fn parse_jj_log(raw: &str) -> crate::commits::Log {
+    use crate::commits::{Commit, Flow, Log, LogRow, FS, LOG_LIMIT, START};
+
+    let mut log = Log::default();
+    for line in raw.lines() {
+        let Some((graph, fields)) = line.split_once(START) else {
+            let graph = line.trim_end();
+            if !graph.is_empty() {
+                log.rows.push(LogRow::Graph(graph.to_string()));
+            }
+            continue;
+        };
+        if log.commits.len() == LOG_LIMIT {
+            log.truncated = true;
+            break;
+        }
+        let f: Vec<&str> = fields.splitn(10, FS).collect();
+        if f.len() < 10 {
+            continue;
+        }
+        let non_root_parents = f[4].split_whitespace().filter(|p| !is_root_id(p)).count();
+        let subject = if f[9].is_empty() {
+            "(no description)".to_string()
+        } else {
+            f[9].to_string()
+        };
+        log.rows.push(LogRow::Commit {
+            graph: graph.to_string(),
+            index: log.commits.len(),
+        });
+        log.commits.push(Commit {
+            sha: f[0].to_string(),
+            short: f[1].to_string(),
+            author: f[2].to_string(),
+            at: f[3].parse().unwrap_or(0),
+            merge: non_root_parents > 1,
+            refs: parse_jj_commit_refs(f[5], f[6], f[7], f[8]),
+            subject,
+            flow: Flow::Shared,
+        });
+    }
+    while matches!(log.rows.last(), Some(LogRow::Graph(_))) {
+        log.rows.pop();
+    }
+    log
+}
+
+fn parse_jj_file_changes(
+    files_raw: &str,
+    stats_raw: &str,
+    patch: &[crate::commits::PatchLine],
+) -> Vec<crate::commits::FileChange> {
+    use crate::commits::{FileChange, FileStatus, LineKind, FS};
+    use std::collections::HashMap;
+
+    let mut binary_paths: HashSet<&str> = HashSet::new();
+    let mut current_file: Option<&str> = None;
+    for line in patch {
+        match line.kind {
+            LineKind::File => current_file = Some(line.text.as_str()),
+            LineKind::Note if line.text.starts_with("binary file") => {
+                if let Some(p) = current_file {
+                    binary_paths.insert(p);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut stats: HashMap<&str, (u32, u32)> = HashMap::new();
+    for rec in stats_raw.split('\x1d') {
+        if rec.is_empty() {
+            continue;
+        }
+        let mut parts = rec.splitn(3, FS);
+        let Some(path) = parts.next() else {
+            continue;
+        };
+        let added = parts.next().and_then(|s| s.parse::<u32>().ok());
+        let removed = parts.next().and_then(|s| s.parse::<u32>().ok());
+        if let (Some(a), Some(r)) = (added, removed) {
+            stats.insert(path, (a, r));
+        }
+    }
+
+    let mut out = Vec::new();
+    for rec in files_raw.split('\x1d') {
+        if rec.is_empty() {
+            continue;
+        }
+        let mut parts = rec.splitn(3, FS);
+        let status_ch = parts.next().unwrap_or("M");
+        let source = parts.next().unwrap_or("");
+        let target = parts.next().unwrap_or("");
+        let (status, path, from) = match status_ch {
+            "A" => (FileStatus::Added, target.to_string(), None),
+            "D" => (FileStatus::Deleted, source.to_string(), None),
+            "R" => (
+                FileStatus::Renamed,
+                target.to_string(),
+                Some(source.to_string()),
+            ),
+            "C" => (
+                FileStatus::Copied,
+                target.to_string(),
+                Some(source.to_string()),
+            ),
+            _ => (FileStatus::Modified, target.to_string(), None),
+        };
+        let counts = stats.get(path.as_str()).copied();
+        let lines = match counts {
+            Some((0, 0)) if binary_paths.contains(path.as_str()) => None,
+            other => other,
+        };
+        out.push(FileChange {
+            path,
+            from,
+            status,
+            lines,
+        });
+    }
+    out
+}
+
+pub(crate) async fn load_log(
+    root: &Path,
+    behind_revset: &str,
+    scope: crate::commits::Scope,
+) -> Result<crate::commits::Log> {
+    use crate::commits::{Flow, Scope, LOG_LIMIT};
+
+    ensure_available().await?;
+
+    let behind_trimmed = behind_revset.trim();
+    let limit = format!("{}", LOG_LIMIT + 1);
+    let primary_revset = match scope {
+        Scope::All => "all() ~ root()".to_string(),
+        Scope::Branch => {
+            if behind_trimmed.is_empty() {
+                "(::@ | mutable()) ~ root()".to_string()
+            } else {
+                format!("(::@ | ::present({behind_trimmed}) | mutable()) ~ root()")
+            }
+        }
+    };
+
+    let run_graph = |revset: String| {
+        let limit = limit.clone();
+        async move {
+            let mut cmd = jj_command_with_node(
+                root,
+                &[
+                    "log",
+                    "--ignore-working-copy",
+                    "-n",
+                    &limit,
+                    "-r",
+                    &revset,
+                    "-T",
+                    HISTORY_LOG_TEMPLATE,
+                ],
+                Some(HISTORY_LOG_NODE),
+            );
+            let output = tokio::time::timeout(JJ_TIMEOUT, cmd.output())
+                .await
+                .map_err(|_| anyhow!("jj command timed out"))?
+                .context("Running jj")?;
+            if !output.status.success() {
+                return Err(anyhow!("{}", format_jj_error(&output.stderr)));
+            }
+            Ok(String::from_utf8_lossy(&output.stdout).to_string())
+        }
+    };
+
+    let has_remote = quick_remote_url(root).is_some();
+    let flow_limit = (LOG_LIMIT + 1).to_string();
+
+    let (raw_res, unpushed_raw, incoming_raw) = tokio::join!(
+        async {
+            match run_graph(primary_revset).await {
+                Ok(out) => Ok(out),
+                Err(err) if scope == Scope::Branch && !behind_trimmed.is_empty() => {
+                    tracing::debug!(error = %err, "retrying jj history log without behind_revset");
+                    run_graph("(::@ | mutable()) ~ root()".to_string()).await
+                }
+                Err(err) => Err(err),
+            }
+        },
+        async {
+            if !has_remote {
+                return None;
+            }
+            let revset = format!("({SHARED_UNPUSHED_REVSET}) ~ @");
+            try_jj(
+                root,
+                &[
+                    "--ignore-working-copy",
+                    "log",
+                    "--no-graph",
+                    "-n",
+                    &flow_limit,
+                    "-r",
+                    &revset,
+                    "-T",
+                    r#"commit_id ++ "\n""#,
+                ],
+            )
+            .await
+        },
+        async {
+            if behind_trimmed.is_empty() {
+                return None;
+            }
+            let revset = format!("(@..present({behind_trimmed})) ~ root()");
+            try_jj(
+                root,
+                &[
+                    "--ignore-working-copy",
+                    "log",
+                    "--no-graph",
+                    "-n",
+                    &flow_limit,
+                    "-r",
+                    &revset,
+                    "-T",
+                    r#"commit_id ++ "\n""#,
+                ],
+            )
+            .await
+        }
+    );
+
+    let mut log = parse_jj_log(&raw_res?);
+    let unpushed: HashSet<String> = unpushed_raw
+        .map(|s| s.lines().map(|l| l.trim().to_string()).collect())
+        .unwrap_or_default();
+    let incoming: HashSet<String> = incoming_raw
+        .map(|s| s.lines().map(|l| l.trim().to_string()).collect())
+        .unwrap_or_default();
+
+    for commit in &mut log.commits {
+        commit.flow = if unpushed.contains(&commit.sha) {
+            Flow::Unpushed
+        } else if incoming.contains(&commit.sha) {
+            Flow::Incoming
+        } else {
+            Flow::Shared
+        };
+    }
+
+    Ok(log)
+}
+
+pub(crate) async fn load_commit(root: &Path, commit_id: &str) -> Result<crate::commits::Changes> {
+    use crate::commits::{Changes, Header, DIFF_CAP, FS, RS};
+
+    ensure_available().await?;
+
+    let detail_args = [
+        "--ignore-working-copy",
+        "log",
+        "--no-graph",
+        "-r",
+        commit_id,
+        "-T",
+        COMMIT_DETAIL_TEMPLATE,
+    ];
+    let patch_args = ["--ignore-working-copy", "diff", "-r", commit_id, "--git"];
+    let (detail_res, patch_res) = tokio::join!(
+        run_jj(root, &detail_args),
+        run_jj_capped(root, &patch_args, DIFF_CAP),
+    );
+
+    let detail_raw = detail_res?;
+    let (patch_raw, truncated) = patch_res?;
+    let patch = crate::commits::parse_patch(&patch_raw);
+
+    let mut sections = detail_raw.splitn(3, RS);
+    let header_raw = sections.next().unwrap_or("");
+    let files_raw = sections.next().unwrap_or("");
+    let stats_raw = sections.next().unwrap_or("");
+
+    let f: Vec<&str> = header_raw.splitn(15, FS).collect();
+    let header = (f.len() >= 15).then(|| Header {
+        sha: format!("{}  ·  change {}", f[0], f[1]),
+        parents: f[2]
+            .split_whitespace()
+            .filter(|p| !is_root_id(p))
+            .map(str::to_string)
+            .collect(),
+        author: f[3].to_string(),
+        author_email: f[4].to_string(),
+        author_date: f[5].to_string(),
+        author_at: f[6].parse().unwrap_or(0),
+        committer: f[7].to_string(),
+        committer_email: f[8].to_string(),
+        committer_date: f[9].to_string(),
+        refs: parse_jj_commit_refs(f[10], f[11], f[12], f[13]),
+        message: f[14].trim_end().to_string(),
+    });
+
+    let files = parse_jj_file_changes(files_raw, stats_raw, &patch);
+    Ok(Changes {
+        header,
+        files,
+        patch,
+        truncated,
+    })
+}
+
+pub(crate) async fn load_uncommitted(
+    root: &Path,
+    snapshot_mode: JjSnapshotMode,
+) -> Result<crate::commits::Changes> {
+    use crate::commits::{Changes, DIFF_CAP, RS};
+
+    ensure_available().await?;
+
+    let detail_args: Vec<&str> = match snapshot_mode {
+        JjSnapshotMode::Unrecorded => vec![
+            "--no-integrate-operation",
+            "--config",
+            "signing.behavior=drop",
+            "log",
+            "--no-graph",
+            "-r",
+            "@",
+            "-T",
+            UNCOMMITTED_DETAIL_TEMPLATE,
+        ],
+        JjSnapshotMode::Record => vec![
+            "log",
+            "--no-graph",
+            "-r",
+            "@",
+            "-T",
+            UNCOMMITTED_DETAIL_TEMPLATE,
+        ],
+        JjSnapshotMode::Off => vec![
+            "--ignore-working-copy",
+            "log",
+            "--no-graph",
+            "-r",
+            "@",
+            "-T",
+            UNCOMMITTED_DETAIL_TEMPLATE,
+        ],
+    };
+
+    let output = run_jj_output(root, &detail_args).await?;
+    let (detail_raw, op_id) = if output.status.success() {
+        let stdout = String::from_utf8_lossy(&output.stdout).to_string();
+        let op = (snapshot_mode == JjSnapshotMode::Unrecorded)
+            .then(|| parse_uncommitted_op_id(&output.stderr))
+            .flatten();
+        (stdout, op)
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if snapshot_mode != JjSnapshotMode::Off && is_stale_working_copy_error(&stderr) {
+            let fallback = run_jj(
+                root,
+                &[
+                    "--ignore-working-copy",
+                    "log",
+                    "--no-graph",
+                    "-r",
+                    "@",
+                    "-T",
+                    UNCOMMITTED_DETAIL_TEMPLATE,
+                ],
+            )
+            .await?;
+            (fallback, None)
+        } else {
+            return Err(anyhow!("{}", format_jj_error(&output.stderr)));
+        }
+    };
+
+    let diff_args: Vec<String> = match op_id {
+        Some(op) => vec![
+            "--at-op".into(),
+            op,
+            "diff".into(),
+            "-r".into(),
+            "@".into(),
+            "--git".into(),
+        ],
+        None => vec![
+            "--ignore-working-copy".into(),
+            "diff".into(),
+            "-r".into(),
+            "@".into(),
+            "--git".into(),
+        ],
+    };
+    let diff_refs: Vec<&str> = diff_args.iter().map(String::as_str).collect();
+    let (patch_raw, truncated) = run_jj_capped(root, &diff_refs, DIFF_CAP).await?;
+    let patch = crate::commits::parse_patch(&patch_raw);
+
+    let mut sections = detail_raw.splitn(2, RS);
+    let files_raw = sections.next().unwrap_or("");
+    let stats_raw = sections.next().unwrap_or("");
+    let files = parse_jj_file_changes(files_raw, stats_raw, &patch);
+
+    Ok(Changes {
+        header: None,
+        files,
+        patch,
+        truncated,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2535,6 +3092,219 @@ auto-update-stale = true
             let parts: Vec<&str> = merge_pin.split(',').collect();
             assert_eq!(parts.len(), 2, "{merge_pin}");
             assert!(parts[0] < parts[1], "{merge_pin}");
+        })
+        .await;
+    }
+
+    #[test]
+    fn parse_jj_log_handles_unicode_graph_elision_and_truncation() {
+        use crate::commits::{LogRow, RefKind, FS, LOG_LIMIT, START};
+
+        let raw = format!(
+            "@  {START}aaa{FS}a1234567{FS}Alice{FS}100{FS}bbb ccc{FS}@{FS}main{FS}main@origin{FS}v1.0{FS}\n\
+             ├─╮\n\
+             │ ○  {START}bbb{FS}b1234567{FS}Bob{FS}90{FS}{ROOT_FULL_ID}{FS}{FS}{FS}{FS}{FS}initial\n\
+             │\n\
+             ~\n"
+        );
+        let log = parse_jj_log(&raw);
+        assert!(!log.truncated);
+        assert_eq!(log.commits.len(), 2);
+        assert_eq!(log.rows.len(), 3, "trailing │ and ~ should be trimmed");
+        assert!(matches!(&log.rows[1], LogRow::Graph(g) if g == "├─╮"));
+        assert!(log.commits[0].merge);
+        assert!(!log.commits[1].merge);
+        assert_eq!(log.commits[0].subject, "(no description)");
+        assert_eq!(log.commits[0].refs.len(), 4);
+        assert_eq!(log.commits[0].refs[0].kind, RefKind::Head);
+        assert_eq!(log.commits[0].refs[1].kind, RefKind::Local);
+        assert_eq!(log.commits[0].refs[2].kind, RefKind::Remote);
+        assert_eq!(log.commits[0].refs[3].kind, RefKind::Tag);
+
+        let mut many = String::new();
+        for i in 0..=LOG_LIMIT {
+            many.push_str(&format!(
+                "○  {START}{i}{FS}{i}{FS}A{FS}1{FS}{FS}{FS}{FS}{FS}{FS}s{i}\n│\n"
+            ));
+        }
+        let truncated = parse_jj_log(&many);
+        assert_eq!(truncated.commits.len(), LOG_LIMIT);
+        assert!(truncated.truncated);
+        assert!(matches!(truncated.rows.last(), Some(LogRow::Commit { .. })));
+    }
+
+    #[test]
+    fn parse_jj_file_changes_handles_all_statuses_and_binary() {
+        use crate::commits::{FileStatus, LineKind, PatchLine};
+
+        let files_raw = concat!(
+            "A\x1fnew.txt\x1fnew.txt\x1d",
+            "M\x1fmod.txt\x1fmod.txt\x1d",
+            "D\x1fgone.txt\x1fgone.txt\x1d",
+            "R\x1fold {name}.txt\x1fnew name.txt\x1d",
+            "C\x1fsrc.txt\x1fcopy.txt\x1d",
+            "A\x1fimg.bin\x1fimg.bin\x1d",
+        );
+        let stats_raw = concat!(
+            "new.txt\x1f5\x1f0\x1d",
+            "mod.txt\x1f2\x1f1\x1d",
+            "gone.txt\x1f0\x1f3\x1d",
+            "new name.txt\x1f0\x1f0\x1d",
+            "copy.txt\x1f1\x1f0\x1d",
+            "img.bin\x1f0\x1f0\x1d",
+        );
+        let patch = vec![
+            PatchLine {
+                kind: LineKind::File,
+                text: "img.bin".into(),
+                old: None,
+                new: None,
+            },
+            PatchLine {
+                kind: LineKind::Note,
+                text: "binary file, not shown".into(),
+                old: None,
+                new: None,
+            },
+        ];
+        let files = parse_jj_file_changes(files_raw, stats_raw, &patch);
+        assert_eq!(files.len(), 6);
+        assert_eq!(files[0].status, FileStatus::Added);
+        assert_eq!(files[0].lines, Some((5, 0)));
+        assert_eq!(files[1].status, FileStatus::Modified);
+        assert_eq!(files[2].status, FileStatus::Deleted);
+        assert_eq!(files[3].status, FileStatus::Renamed);
+        assert_eq!(files[3].from.as_deref(), Some("old {name}.txt"));
+        assert_eq!(files[3].path, "new name.txt");
+        assert_eq!(files[3].lines, Some((0, 0)));
+        assert_eq!(files[4].status, FileStatus::Copied);
+        assert_eq!(files[4].from.as_deref(), Some("src.txt"));
+        assert_eq!(files[5].status, FileStatus::Added);
+        assert_eq!(
+            files[5].lines, None,
+            "binary file should have no line counts"
+        );
+    }
+
+    #[tokio::test]
+    async fn history_loads_log_commit_uncommitted_and_handles_broken_trunk() {
+        use crate::commits::{FileStatus, Flow, Scope};
+
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path(), "");
+        with_test_env(&env, || async {
+            let remote = dir.path().join("remote.git");
+            run_git_test(
+                dir.path(),
+                &["init", "--bare", "-b", "main", remote.to_str().unwrap()],
+            );
+            let seed = dir.path().join("seed");
+            std::fs::create_dir_all(&seed).unwrap();
+            run_git_test(&seed, &["init", "-b", "main"]);
+            std::fs::write(seed.join("a.txt"), "one\n").unwrap();
+            run_git_test(&seed, &["add", "."]);
+            run_git_test(&seed, &["commit", "-m", "initial"]);
+            run_git_test(
+                &seed,
+                &["remote", "add", "origin", remote.to_str().unwrap()],
+            );
+            run_git_test(&seed, &["push", "-u", "origin", "main"]);
+
+            let repo = dir.path().join("g").join("hist");
+            std::fs::create_dir_all(repo.parent().unwrap()).unwrap();
+            run_jj_test(
+                dir.path(),
+                &env,
+                &[
+                    "git",
+                    "clone",
+                    remote.to_str().unwrap(),
+                    repo.to_str().unwrap(),
+                ],
+            );
+
+            // Local unpushed commit with rename and binary file.
+            std::fs::write(repo.join("b.txt"), "hello\n").unwrap();
+            run_jj_test(&repo, &env, &["commit", "-m", "local unpushed"]);
+            std::fs::rename(repo.join("b.txt"), repo.join("b_renamed.txt")).unwrap();
+            std::fs::write(repo.join("pic.bin"), [0u8, 1, 2, 3]).unwrap();
+            run_jj_test(&repo, &env, &["describe", "-m", "wip wc"]);
+
+            // Push an incoming commit to origin/main and fetch it into jj.
+            std::fs::write(seed.join("remote.txt"), "from remote\n").unwrap();
+            run_git_test(&seed, &["add", "."]);
+            run_git_test(&seed, &["commit", "-m", "incoming commit"]);
+            run_git_test(&seed, &["push", "origin", "main"]);
+            run_jj_test(&repo, &env, &["git", "fetch", "--all-remotes"]);
+
+            let branch_log = load_log(&repo, "trunk()", Scope::Branch).await.unwrap();
+            assert!(
+                branch_log
+                    .commits
+                    .iter()
+                    .any(|c| c.subject == "local unpushed" && c.flow == Flow::Unpushed),
+                "{:?}",
+                branch_log.commits
+            );
+            assert!(
+                branch_log
+                    .commits
+                    .iter()
+                    .any(|c| c.subject == "incoming commit" && c.flow == Flow::Incoming),
+                "{:?}",
+                branch_log.commits
+            );
+
+            let all_log = load_log(&repo, "trunk()", Scope::All).await.unwrap();
+            assert!(all_log.commits.len() >= branch_log.commits.len());
+
+            // Broken trunk() alias still loads history cleanly.
+            run_jj_test(
+                &repo,
+                &env,
+                &[
+                    "config",
+                    "set",
+                    "--repo",
+                    "revset-aliases.\"trunk()\"",
+                    "missing@origin",
+                ],
+            );
+            let resilient = load_log(&repo, "trunk()", Scope::Branch).await.unwrap();
+            assert!(resilient
+                .commits
+                .iter()
+                .any(|c| c.subject == "local unpushed"));
+
+            // Commit detail view.
+            let local_sha = branch_log
+                .commits
+                .iter()
+                .find(|c| c.subject == "local unpushed")
+                .unwrap()
+                .sha
+                .clone();
+            let detail = load_commit(&repo, &local_sha).await.unwrap();
+            assert!(detail.header.as_ref().unwrap().sha.contains("change "));
+            assert_eq!(detail.files.len(), 1);
+            assert_eq!(detail.files[0].status, FileStatus::Added);
+            assert_eq!(detail.files[0].lines, Some((1, 0)));
+
+            // Uncommitted changes (unrecorded) includes rename and binary file.
+            std::fs::write(repo.join("extra.txt"), "unsaved\n").unwrap();
+            let uncommitted = load_uncommitted(&repo, JjSnapshotMode::Unrecorded)
+                .await
+                .unwrap();
+            assert!(uncommitted.header.is_none());
+            assert!(uncommitted
+                .files
+                .iter()
+                .any(|f| f.status == FileStatus::Renamed && f.path == "b_renamed.txt"));
+            assert!(uncommitted
+                .files
+                .iter()
+                .any(|f| f.path == "pic.bin" && f.lines.is_none()));
+            assert!(uncommitted.files.iter().any(|f| f.path == "extra.txt"));
         })
         .await;
     }

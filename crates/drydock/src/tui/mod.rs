@@ -2513,8 +2513,8 @@ mod tests {
         assert!(!app.cfg.visibility.enabled);
     }
 
-    #[test]
-    fn stage_1_guardrails_skip_jj_fetch_and_non_colocated_git_client() {
+    #[tokio::test]
+    async fn stage_1_guardrails_skip_jj_fetch_and_non_colocated_git_client() {
         let mut app = app_with(2);
         app.repos[0].vcs = crate::model::VcsKind::Jj;
         app.repos[0].refs = Some(crate::model::RefsInfo {
@@ -2593,17 +2593,11 @@ mod tests {
             app.active_message()
         );
 
-        // `space` history view refuses cleanly on jj repos in Stage 1.
+        // `space` history view now opens on jj repos (Stage 3).
         history::open(&mut app, &tx);
-        assert!(app.history.is_none());
-        assert!(matches!(app.mode, Mode::Normal));
-        assert!(
-            app.active_message()
-                .unwrap_or_default()
-                .contains("History view is not yet enabled for jj repos"),
-            "{:?}",
-            app.active_message()
-        );
+        assert!(app.history.is_some());
+        assert!(matches!(app.mode, Mode::History));
+        history::close(&mut app);
     }
 
     #[test]

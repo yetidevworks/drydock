@@ -30,8 +30,9 @@ use crate::commits::{
     self, Changes, Commit, FileStatus, Flow, LineKind, Log, LogRow, PatchLine, RefKind, RefLabel,
     Scope,
 };
+use crate::config::{Config, JjSnapshotMode};
 use crate::fmt;
-use crate::model::RepoStatus;
+use crate::model::{RepoStatus, VcsKind};
 
 /// How many diffs to keep in hand, so stepping back and forth between two
 /// commits doesn't ask git twice. Dropped wholesale past this; they're cheap.
@@ -73,21 +74,43 @@ struct Fingerprint {
     dirty: bool,
     ahead: u32,
     behind: u32,
+    op_heads: Vec<String>,
+    hold_pin: Option<String>,
 }
 
 impl Fingerprint {
     fn of(repo: &RepoStatus) -> Self {
+        let (op_heads, hold_pin) = if repo.vcs.is_jj() {
+            (
+                repo.work_key
+                    .as_ref()
+                    .and_then(|k| k.jj.as_ref())
+                    .map(|jk| jk.op_heads.clone())
+                    .unwrap_or_default(),
+                repo.refs
+                    .as_ref()
+                    .and_then(|r| r.jj.as_ref())
+                    .and_then(|j| j.hold_pin.clone()),
+            )
+        } else {
+            (Vec::new(), None)
+        };
         Self {
             head: repo.head_sha().map(str::to_string),
             dirty: repo.flags().dirty,
             ahead: repo.branch_unpushed(),
             behind: repo.branch_behind(),
+            op_heads,
+            hold_pin,
         }
     }
 }
 
 pub struct HistoryView {
     pub root: PathBuf,
+    vcs: VcsKind,
+    snapshot_mode: JjSnapshotMode,
+    behind_revset: String,
     slug: String,
     branch: String,
     upstream: Option<String>,
@@ -138,15 +161,21 @@ enum Row<'a> {
 }
 
 impl HistoryView {
-    pub fn new(repo: &RepoStatus) -> Self {
-        let upstream = repo
-            .refs
-            .as_ref()
-            .and_then(|r| r.current_branch())
-            .filter(|b| !b.gone)
-            .and_then(|b| b.upstream.clone());
+    pub fn new(repo: &RepoStatus, cfg: &Config) -> Self {
+        let upstream = if repo.vcs.is_jj() {
+            None
+        } else {
+            repo.refs
+                .as_ref()
+                .and_then(|r| r.current_branch())
+                .filter(|b| !b.gone)
+                .and_then(|b| b.upstream.clone())
+        };
         Self {
             root: repo.root.clone(),
+            vcs: repo.vcs,
+            snapshot_mode: cfg.jj.snapshot,
+            behind_revset: cfg.jj.behind_revset.clone(),
             slug: repo.slug(),
             branch: repo.branch_label(),
             upstream,
@@ -289,10 +318,17 @@ impl HistoryView {
 
     /// The pane's title: whose history, and which part of it.
     fn title(&self) -> String {
-        let what = match (self.scope, &self.upstream) {
-            (Scope::All, _) => "all branches".to_string(),
-            (Scope::Branch, Some(up)) => format!("{} ⇄ {up}", self.branch),
-            (Scope::Branch, None) => self.branch.clone(),
+        let what = if self.vcs.is_jj() {
+            match self.scope {
+                Scope::All => "all revisions".to_string(),
+                Scope::Branch => self.branch.clone(),
+            }
+        } else {
+            match (self.scope, &self.upstream) {
+                (Scope::All, _) => "all branches".to_string(),
+                (Scope::Branch, Some(up)) => format!("{} ⇄ {up}", self.branch),
+                (Scope::Branch, None) => self.branch.clone(),
+            }
         };
         format!(" {} · {what} ", self.slug)
     }
@@ -366,11 +402,7 @@ pub fn panes(area: Rect) -> (Rect, Rect) {
 /// Open the view on the repo under the table's cursor.
 pub fn open(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
     let Some(repo) = app.current() else { return };
-    if repo.vcs.is_jj() {
-        app.notify("History view is not yet enabled for jj repos");
-        return;
-    }
-    let mut view = HistoryView::new(repo);
+    let mut view = HistoryView::new(repo, &app.cfg);
     view.wrap = app.cfg.ui.history_wrap;
     request_log(&mut view, tx);
     request_changes(&mut view, tx);
@@ -388,11 +420,12 @@ fn request_log(view: &mut HistoryView, tx: &mpsc::UnboundedSender<Input>) {
         task.abort();
     }
     view.log_seq += 1;
-    let (root, seq, scope) = (view.root.clone(), view.log_seq, view.scope);
+    let (root, vcs, seq, scope) = (view.root.clone(), view.vcs, view.log_seq, view.scope);
     let upstream = view.upstream.clone();
+    let behind_revset = view.behind_revset.clone();
     let tx = tx.clone();
     view.log_task = Some(tokio::spawn(async move {
-        let result = commits::load_log(&root, upstream.as_deref(), scope)
+        let result = commits::load_log(&root, vcs, upstream.as_deref(), &behind_revset, scope)
             .await
             .map_err(|e| format!("{e:#}"));
         let _ = tx.send(Input::History(Box::new(Loaded::Log { root, seq, result })));
@@ -414,10 +447,12 @@ fn request_changes(view: &mut HistoryView, tx: &mpsc::UnboundedSender<Input>) {
         task.abort();
     }
     let root = view.root.clone();
+    let vcs = view.vcs;
+    let snapshot_mode = view.snapshot_mode;
     let tx = tx.clone();
     let wanted = entry.clone();
     let task = tokio::spawn(async move {
-        let result = load_entry(&root, &wanted).await;
+        let result = load_entry(&root, vcs, snapshot_mode, &wanted).await;
         let _ = tx.send(Input::History(Box::new(Loaded::Changes {
             root,
             entry: wanted,
@@ -427,10 +462,15 @@ fn request_changes(view: &mut HistoryView, tx: &mpsc::UnboundedSender<Input>) {
     view.changes_task = Some((entry, task));
 }
 
-async fn load_entry(root: &Path, entry: &Entry) -> Result<Arc<Changes>, String> {
+async fn load_entry(
+    root: &Path,
+    vcs: VcsKind,
+    snapshot_mode: JjSnapshotMode,
+    entry: &Entry,
+) -> Result<Arc<Changes>, String> {
     match entry {
-        Entry::Uncommitted => commits::load_uncommitted(root).await,
-        Entry::Commit(sha) => commits::load_commit(root, sha).await,
+        Entry::Uncommitted => commits::load_uncommitted(root, vcs, snapshot_mode).await,
+        Entry::Commit(sha) => commits::load_commit(root, vcs, sha).await,
     }
     .map(Arc::new)
     .map_err(|e| format!("{e:#}"))
@@ -487,6 +527,9 @@ pub fn on_repo_update(app: &mut App, root: &Path, tx: &mpsc::UnboundedSender<Inp
     }
 
     let fingerprint = Fingerprint::of(repo);
+    if view.vcs.is_jj() {
+        view.branch = repo.branch_label();
+    }
     let dirty = dirty_label(repo);
     view.changes.remove(&Entry::Uncommitted);
     let was_dirty = view.dirty.is_some();
@@ -513,14 +556,20 @@ pub fn on_repo_update(app: &mut App, root: &Path, tx: &mpsc::UnboundedSender<Inp
 /// Load everything synchronously, for `tui-snapshot`.
 pub async fn open_now(app: &mut App, wrap: bool) {
     let Some(repo) = app.current() else { return };
-    let mut view = HistoryView::new(repo);
+    let mut view = HistoryView::new(repo, &app.cfg);
     view.wrap = wrap || app.cfg.ui.history_wrap;
-    let log = commits::load_log(&view.root, view.upstream.as_deref(), view.scope)
-        .await
-        .map_err(|e| format!("{e:#}"));
+    let log = commits::load_log(
+        &view.root,
+        view.vcs,
+        view.upstream.as_deref(),
+        &view.behind_revset,
+        view.scope,
+    )
+    .await
+    .map_err(|e| format!("{e:#}"));
     view.set_log(log, panes(app.area).0.height as usize);
     if let Some(entry) = view.selected() {
-        let result = load_entry(&view.root, &entry).await;
+        let result = load_entry(&view.root, view.vcs, view.snapshot_mode, &entry).await;
         view.changes.insert(entry, result);
     }
     app.history = Some(view);
@@ -552,12 +601,19 @@ pub fn handle_key(app: &mut App, key: KeyEvent, tx: &mpsc::UnboundedSender<Input
                     Scope::All => Scope::Branch,
                 };
                 request_log(view, tx);
-                let what = match view.scope {
-                    Scope::All => "every branch".to_string(),
-                    Scope::Branch => match &view.upstream {
-                        Some(up) => format!("{} and {up}", view.branch),
-                        None => view.branch.clone(),
-                    },
+                let what = if view.vcs.is_jj() {
+                    match view.scope {
+                        Scope::All => "all revisions".to_string(),
+                        Scope::Branch => view.branch.clone(),
+                    }
+                } else {
+                    match view.scope {
+                        Scope::All => "every branch".to_string(),
+                        Scope::Branch => match &view.upstream {
+                            Some(up) => format!("{} and {up}", view.branch),
+                            None => view.branch.clone(),
+                        },
+                    }
                 };
                 app.notify(format!("History of {what}"));
             }
@@ -926,7 +982,10 @@ fn compact_labels(refs: &[RefLabel]) -> Vec<RefLabel> {
             RefKind::Remote
                 if r.name
                     .split_once('/')
-                    .is_some_and(|(_, branch)| locals.contains(&branch)) => {}
+                    .is_some_and(|(_, branch)| locals.contains(&branch))
+                    || r.name
+                        .split_once('@')
+                        .is_some_and(|(branch, _)| locals.contains(&branch)) => {}
             _ => out.push(r.clone()),
         }
     }
@@ -961,8 +1020,8 @@ const LANES: &[Color] = &[
     Color::LightRed,
 ];
 
-/// Git's ASCII graph, redrawn with box-drawing characters and a colour per
-/// lane, cut or padded to `width`.
+/// Git's ASCII graph and jj's Unicode graph, drawn with box-drawing
+/// characters and a colour per lane, cut or padded to `width`.
 fn graph_spans(graph: &str, commit: Option<&Commit>, width: usize) -> Vec<Span<'static>> {
     let mut spans = Vec::new();
     let mut count = 0;
@@ -970,17 +1029,27 @@ fn graph_spans(graph: &str, commit: Option<&Commit>, width: usize) -> Vec<Span<'
         if count == width {
             break;
         }
-        let glyph = match ch {
-            '*' if commit.is_some_and(|c| c.merge) => '◆',
-            '*' => '●',
-            '|' => '│',
-            '/' => '╱',
-            '\\' => '╲',
-            '-' => '─',
-            other => other,
+        let (glyph, style) = match ch {
+            '@' => (
+                '@',
+                Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+            ),
+            '×' => (
+                '×',
+                Style::default().fg(TROUBLE).add_modifier(Modifier::BOLD),
+            ),
+            '~' => ('~', Style::default().fg(DIM)),
+            '*' if commit.is_some_and(|c| c.merge) => {
+                ('◆', Style::default().fg(LANES[(i / 2) % LANES.len()]))
+            }
+            '*' => ('●', Style::default().fg(LANES[(i / 2) % LANES.len()])),
+            '|' => ('│', Style::default().fg(LANES[(i / 2) % LANES.len()])),
+            '/' => ('╱', Style::default().fg(LANES[(i / 2) % LANES.len()])),
+            '\\' => ('╲', Style::default().fg(LANES[(i / 2) % LANES.len()])),
+            '-' => ('─', Style::default().fg(LANES[(i / 2) % LANES.len()])),
+            other => (other, Style::default().fg(LANES[(i / 2) % LANES.len()])),
         };
-        let colour = LANES[(i / 2) % LANES.len()];
-        spans.push(Span::styled(glyph.to_string(), Style::default().fg(colour)));
+        spans.push(Span::styled(glyph.to_string(), style));
         count += 1;
     }
     // One space past the widest graph, so the hash never touches a lane.
@@ -994,6 +1063,7 @@ fn graph_spans(graph: &str, commit: Option<&Commit>, width: usize) -> Vec<Span<'
 struct Doc<'a> {
     prefix: Vec<Line<'static>>,
     changes: &'a Changes,
+    is_jj: bool,
 }
 
 impl<'a> Doc<'a> {
@@ -1001,6 +1071,7 @@ impl<'a> Doc<'a> {
         Self {
             prefix: prefix_lines(view, changes, now),
             changes,
+            is_jj: view.vcs.is_jj(),
         }
     }
 
@@ -1015,7 +1086,11 @@ impl<'a> Doc<'a> {
         match self.changes.patch.get(i - self.prefix.len()) {
             Some(line) => patch_line(line),
             None => Line::from(Span::styled(
-                " … the diff stops here, a couple of megabytes in. t opens it in your git client.",
+                if self.is_jj {
+                    " … the diff stops here, a couple of megabytes in. t opens it in your client."
+                } else {
+                    " … the diff stops here, a couple of megabytes in. t opens it in your git client."
+                },
                 Style::default().fg(DIM),
             )),
         }
@@ -1318,14 +1393,22 @@ fn prefix_lines(view: &HistoryView, changes: &Changes, now: i64) -> Vec<Line<'st
                     Flow::Unpushed => lines.push(Line::from(vec![
                         label(""),
                         Span::styled(
-                            format!("↑ not pushed to {up} yet"),
+                            if view.vcs.is_jj() {
+                                "↑ not pushed to a remote yet".to_string()
+                            } else {
+                                format!("↑ not pushed to {up} yet")
+                            },
                             Style::default().fg(UNPUSHED),
                         ),
                     ])),
                     Flow::Incoming => lines.push(Line::from(vec![
                         label(""),
                         Span::styled(
-                            format!("↓ on {up}, not pulled yet"),
+                            if view.vcs.is_jj() {
+                                format!("↓ on {}, not in @ yet", view.behind_revset)
+                            } else {
+                                format!("↓ on {up}, not pulled yet")
+                            },
                             Style::default().fg(BEHIND).add_modifier(Modifier::BOLD),
                         ),
                     ])),
@@ -1350,7 +1433,11 @@ fn prefix_lines(view: &HistoryView, changes: &Changes, now: i64) -> Vec<Line<'st
                 Style::default().fg(DIRTY).add_modifier(Modifier::BOLD),
             )));
             lines.push(Line::from(Span::styled(
-                " staged and unstaged together, against HEAD, then untracked files by name",
+                if view.vcs.is_jj() {
+                    " working copy (@) changes against its parent"
+                } else {
+                    " staged and unstaged together, against HEAD, then untracked files by name"
+                },
                 Style::default().fg(DIM),
             )));
         }
@@ -1493,7 +1580,7 @@ mod tests {
     fn view(dirty: bool) -> HistoryView {
         let mut repo = RepoStatus::new(PathBuf::from("/p/g/r"), "g".into(), "r".into());
         repo.work = None;
-        let mut v = HistoryView::new(&repo);
+        let mut v = HistoryView::new(&repo, &Config::default());
         if dirty {
             v.dirty = Some("~1".into());
         }
@@ -1652,5 +1739,88 @@ mod tests {
     #[test]
     fn control_characters_never_reach_the_terminal() {
         assert_eq!(clean("a\tb\x1b[2Jc\r"), "a    b[2Jc");
+    }
+
+    #[test]
+    fn graph_spans_colour_jj_unicode_glyphs() {
+        let spans = graph_spans("@ × ~ ○ ◆ │ ", None, 12);
+        assert_eq!(spans[0].content, "@");
+        assert_eq!(spans[0].style.fg, Some(ACCENT));
+        assert!(spans[0].style.add_modifier.contains(Modifier::BOLD));
+
+        assert_eq!(spans[2].content, "×");
+        assert_eq!(spans[2].style.fg, Some(TROUBLE));
+        assert!(spans[2].style.add_modifier.contains(Modifier::BOLD));
+
+        assert_eq!(spans[4].content, "~");
+        assert_eq!(spans[4].style.fg, Some(DIM));
+
+        assert_eq!(spans[6].content, "○");
+        assert_eq!(spans[6].style.fg, Some(LANES[(6 / 2) % LANES.len()]));
+        assert_eq!(spans[8].content, "◆");
+        assert_eq!(spans[8].style.fg, Some(LANES[(8 / 2) % LANES.len()]));
+        assert_eq!(spans[10].content, "│");
+        assert_eq!(spans[10].style.fg, Some(LANES[(10 / 2) % LANES.len()]));
+    }
+
+    #[test]
+    fn compact_labels_drops_in_sync_jj_remote_bookmarks() {
+        let label = |name: &str, kind| RefLabel {
+            name: name.into(),
+            kind,
+        };
+        let refs = vec![
+            label("@", RefKind::Head),
+            label("main", RefKind::Local),
+            label("main@origin", RefKind::Remote),
+            label("feat@origin", RefKind::Remote),
+            label("v1.0.0", RefKind::Tag),
+        ];
+        assert_eq!(
+            compact_labels(&refs),
+            vec![
+                label("main", RefKind::Head),
+                label("feat@origin", RefKind::Remote),
+                label("v1.0.0", RefKind::Tag),
+            ]
+        );
+    }
+
+    #[test]
+    fn fingerprint_tracks_jj_op_heads_and_hold_pin() {
+        let mut repo = RepoStatus::new(PathBuf::from("/p/g/jj"), "g".into(), "jj".into());
+        repo.vcs = VcsKind::Jj;
+        repo.work_key = Some(crate::model::WorkKey {
+            head_sha: None,
+            index_mtime: None,
+            index_size: None,
+            info_exclude_mtime: None,
+            global_excludes_mtime: None,
+            jj: Some(crate::model::JjWorkKey {
+                op_heads: vec!["op1".into()],
+                checkout_mtime: None,
+                checkout_size: None,
+                tree_state_mtime: None,
+                tree_state_size: None,
+                git_head_mtime: None,
+                git_head_size: None,
+                git_index_mtime: None,
+                git_index_size: None,
+                git_packed_refs_mtime: None,
+                git_packed_refs_size: None,
+                git_refs_mtime: None,
+                snapshot_mode: JjSnapshotMode::Unrecorded,
+            }),
+        });
+        let fp1 = Fingerprint::of(&repo);
+        repo.work_key
+            .as_mut()
+            .unwrap()
+            .jj
+            .as_mut()
+            .unwrap()
+            .op_heads = vec!["op2".into()];
+        let fp2 = Fingerprint::of(&repo);
+        assert_ne!(fp1, fp2);
     }
 }
