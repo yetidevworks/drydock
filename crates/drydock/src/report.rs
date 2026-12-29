@@ -269,13 +269,21 @@ pub fn detail(repo: &RepoStatus, now: i64) -> String {
         if let Some(url) = &refs.remote_url {
             out.push_str(&format!("  remote       {url}\n"));
             match refs.fetched_at {
+                Some(at) if refs.jj.is_some() => {
+                    out.push_str(&format!(
+                        "  fetched      {} ago (lower bound)\n",
+                        fmt::age(at, now)
+                    ));
+                }
                 Some(at) => {
                     out.push_str(&format!("  fetched      {} ago\n", fmt::age(at, now)));
                 }
-                None if refs.jj.is_none() => {
+                None if refs.jj.is_some() => {
+                    out.push_str("  fetched      unknown (lower bound; no fetch recorded yet)\n")
+                }
+                None => {
                     out.push_str("  fetched      never — the behind count has never been checked\n")
                 }
-                None => {}
             }
         } else {
             out.push_str("  remote       (none)\n");
@@ -905,6 +913,54 @@ mod tests {
         });
         assert_eq!(repo.activity_at(), 1_000);
         assert_eq!(view(&repo, 2_000).activity_at, 1_000);
+    }
+
+    #[test]
+    fn detail_marks_fetched_as_lower_bound_only_for_jj() {
+        let mut git_repo = RepoStatus::new("/tmp/git".into(), "g".into(), "git".into());
+        git_repo.refs = Some(crate::model::RefsInfo {
+            head: crate::model::Head::Branch("main".into()),
+            branches: vec![branch("main", 0, 0)],
+            last_commit: None,
+            stashes: 0,
+            operation: None,
+            newest_tag: None,
+            described_tag: None,
+            commits_since_tag: Some(0),
+            since_tag_subjects: Vec::new(),
+            tags_orphaned: false,
+            index_mtime: None,
+            fetched_at: Some(1_000),
+            remote_url: Some("git@github.com:o/git.git".into()),
+            changelog: None,
+            is_bare: false,
+            is_shallow: false,
+            worktree_of: None,
+            jj: None,
+        });
+        let git_detail = detail(&git_repo, 2_000);
+        assert!(!git_detail.contains("lower bound"), "{git_detail}");
+
+        let mut jj_repo = git_repo.clone();
+        jj_repo.vcs = crate::model::VcsKind::Jj;
+        let refs = jj_repo.refs.as_mut().unwrap();
+        refs.jj = Some(crate::model::JjInfo {
+            hold_pin: None,
+            unpushed: 0,
+            behind: Some(0),
+            attention: crate::model::JjAttention::default(),
+            is_colocated: false,
+            repo_id: "/tmp/jj/.jj/repo".into(),
+        });
+        let jj_detail = detail(&jj_repo, 2_000);
+        assert!(jj_detail.contains("lower bound"), "{jj_detail}");
+
+        jj_repo.refs.as_mut().unwrap().fetched_at = None;
+        let jj_unknown = detail(&jj_repo, 2_000);
+        assert!(
+            jj_unknown.contains("unknown (lower bound; no fetch recorded yet)"),
+            "{jj_unknown}"
+        );
     }
 
     fn branch(name: &str, ahead: u32, behind: u32) -> crate::model::BranchInfo {

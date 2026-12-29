@@ -1497,6 +1497,13 @@ fn render_detail(f: &mut Frame, app: &App, area: Rect) -> u16 {
         ]));
         if refs.remote_url.is_some() {
             match refs.fetched_at {
+                Some(at) if refs.jj.is_some() => lines.push(Line::from(vec![
+                    label("fetched"),
+                    Span::styled(
+                        format!("{} ago (lower bound)", fmt::age(at, app.now)),
+                        Style::default().fg(DIM),
+                    ),
+                ])),
                 Some(at) => lines.push(Line::from(vec![
                     label("fetched"),
                     Span::styled(
@@ -1504,14 +1511,20 @@ fn render_detail(f: &mut Frame, app: &App, area: Rect) -> u16 {
                         Style::default().fg(DIM),
                     ),
                 ])),
-                None if refs.jj.is_none() => lines.push(Line::from(vec![
+                None if refs.jj.is_some() => lines.push(Line::from(vec![
+                    label("fetched"),
+                    Span::styled(
+                        "unknown (lower bound; no fetch recorded yet)".to_string(),
+                        Style::default().fg(DIM),
+                    ),
+                ])),
+                None => lines.push(Line::from(vec![
                     label("fetched"),
                     Span::styled(
                         "never — this repo's behind count has never been checked".to_string(),
                         Style::default().fg(BEHIND),
                     ),
                 ])),
-                None => {}
             }
         }
         if let Some(jj) = &refs.jj {

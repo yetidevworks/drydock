@@ -681,6 +681,145 @@ fn compute_hold_pin(wc: Option<&ParsedCommitRow>) -> Option<String> {
 // Tier 1: shared repo graph state + per-workspace refs
 // ---------------------------------------------------------------------------
 
+/// Summary of what `jj git fetch --all-remotes` changed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct JjFetchSummary {
+    pub bookmarks_updated: u32,
+    pub commits_abandoned: u32,
+    pub commits_rebased: u32,
+    pub conflicts_introduced: u32,
+    pub working_copy_updated: bool,
+    pub nothing_changed: bool,
+}
+
+impl JjFetchSummary {
+    pub fn format_note(&self, slug: &str) -> String {
+        let mut parts = Vec::new();
+        if self.bookmarks_updated > 0 {
+            parts.push(format!(
+                "{} bookmark{} updated",
+                self.bookmarks_updated,
+                if self.bookmarks_updated == 1 { "" } else { "s" }
+            ));
+        }
+        if self.commits_abandoned > 0 {
+            parts.push(format!("{} abandoned", self.commits_abandoned));
+        }
+        if self.commits_rebased > 0 {
+            parts.push(format!("{} rebased", self.commits_rebased));
+        }
+        if self.conflicts_introduced > 0 {
+            parts.push(format!(
+                "{} new conflict{}",
+                self.conflicts_introduced,
+                if self.conflicts_introduced == 1 {
+                    ""
+                } else {
+                    "s"
+                }
+            ));
+        }
+        if self.working_copy_updated {
+            parts.push("working copy updated".to_string());
+        }
+        if !parts.is_empty() {
+            format!("Fetched {slug}: {}", parts.join(", "))
+        } else if self.nothing_changed {
+            format!("Fetched {slug}: nothing changed")
+        } else {
+            format!("Fetched {slug}")
+        }
+    }
+}
+
+fn parse_leading_u32(text: &str) -> Option<u32> {
+    text.split_whitespace().next()?.parse::<u32>().ok()
+}
+
+pub(crate) fn parse_fetch_summary(stdout: &str, stderr: &str) -> JjFetchSummary {
+    let mut summary = JjFetchSummary::default();
+    for line in stdout.lines().chain(stderr.lines()) {
+        let trimmed = line.trim();
+        if trimmed.starts_with("bookmark:") {
+            summary.bookmarks_updated += 1;
+        } else if let Some(rest) = trimmed.strip_prefix("Abandoned ") {
+            if let Some(n) = parse_leading_u32(rest) {
+                summary.commits_abandoned += n;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("Rebased ") {
+            if let Some(n) = parse_leading_u32(rest) {
+                summary.commits_rebased += n;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("New conflicts appeared in ") {
+            if let Some(n) = parse_leading_u32(rest) {
+                summary.conflicts_introduced += n;
+            }
+        } else if trimmed.starts_with("Working copy") && trimmed.contains("now at:") {
+            summary.working_copy_updated = true;
+        } else if trimmed == "Nothing changed." {
+            summary.nothing_changed = true;
+        }
+    }
+    summary
+}
+
+pub(crate) fn parse_op_log_fetched_at(raw: &str) -> Option<i64> {
+    raw.lines()
+        .filter_map(|line| {
+            let (ts, desc) = line.split_once('\t')?;
+            let at = ts.trim().parse::<i64>().ok()?;
+            desc.trim()
+                .to_ascii_lowercase()
+                .starts_with("fetch from ")
+                .then_some(at)
+        })
+        .max()
+}
+
+/// Fetch all remotes for a jj repository non-interactively and record the
+/// fetch timestamp for lower-bound freshness tracking.
+pub async fn fetch(root: &Path, timeout: Duration) -> Result<JjFetchSummary> {
+    ensure_available().await?;
+
+    let mut cmd = Command::new("jj");
+    cmd.current_dir(root)
+        .args([
+            "--no-pager",
+            "--color=never",
+            "git",
+            "fetch",
+            "--all-remotes",
+        ])
+        .env("LC_ALL", "C")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(test)]
+    let _ = TEST_JJ_ENV.try_with(|env| {
+        cmd.env("HOME", &env.home)
+            .env("XDG_CONFIG_HOME", &env.xdg_config_home)
+            .env("JJ_CONFIG", &env.jj_config);
+    });
+
+    let output = tokio::time::timeout(timeout, cmd.output())
+        .await
+        .map_err(|_| anyhow!("jj git fetch timed out"))?
+        .context("Running jj git fetch")?;
+    if !output.status.success() {
+        return Err(anyhow!("{}", format_jj_error(&output.stderr)));
+    }
+
+    if let Ok(repo_id) = resolve_repo_dir(root) {
+        crate::cache::record_jj_fetched(repo_id, git::now_unix());
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Ok(parse_fetch_summary(&stdout, &stderr))
+}
+
 /// Repo-wide commit graph state computed once per canonical `.jj/repo` and
 /// shared across all sibling workspaces during a sweep.
 #[derive(Clone, Debug)]
@@ -714,7 +853,7 @@ pub(crate) async fn probe_shared_repo(
     let remote_url = git_dir
         .as_ref()
         .and_then(|d| git::scan_git_config_file(&d.join("config")).remote_url);
-    let fetched_at = git_dir
+    let git_fetch_head_mtime = git_dir
         .as_ref()
         .and_then(|d| git::mtime_secs(&d.join("FETCH_HEAD")));
 
@@ -768,7 +907,7 @@ pub(crate) async fn probe_shared_repo(
     let tag_rev = tag_revset(&cfg.release.tag_pattern);
     let tag_pattern = cfg.release.tag_pattern.clone();
 
-    let (unpushed_attn_res, bm_conflict_res, tags_res) = tokio::join!(
+    let (unpushed_attn_res, bm_conflict_res, tags_res, op_log_raw) = tokio::join!(
         async {
             if has_remote {
                 let revset = format!(
@@ -803,8 +942,37 @@ pub(crate) async fn probe_shared_repo(
             let args = with_view(&["log", "--no-graph", "-r", &tag_rev, "-T", tpl]);
             let refs: Vec<&str> = args.iter().map(String::as_str).collect();
             run_jj(representative_root, &refs).await
+        },
+        async {
+            if !has_remote {
+                return None;
+            }
+            try_jj(
+                representative_root,
+                &[
+                    "op",
+                    "log",
+                    "--ignore-working-copy",
+                    "--no-graph",
+                    "-n",
+                    "200",
+                    "-T",
+                    r#"time.end().utc().format("%s") ++ "\t" ++ description.first_line() ++ "\n""#,
+                ],
+            )
+            .await
         }
     );
+
+    let op_fetch_at = op_log_raw.as_deref().and_then(parse_op_log_fetched_at);
+    let fetched_at = [
+        git_fetch_head_mtime,
+        op_fetch_at,
+        crate::cache::jj_fetched_at(&repo_id),
+    ]
+    .into_iter()
+    .flatten()
+    .max();
 
     let unpushed_attn_raw = unpushed_attn_res?;
     let bm_conflict_raw = bm_conflict_res?;
@@ -3305,6 +3473,146 @@ auto-update-stale = true
                 .iter()
                 .any(|f| f.path == "pic.bin" && f.lines.is_none()));
             assert!(uncommitted.files.iter().any(|f| f.path == "extra.txt"));
+        })
+        .await;
+    }
+
+    #[test]
+    fn parse_fetch_summary_and_op_log_fetched_at() {
+        let stderr = "\
+Fetching from Git remotes: origin
+bookmark: main@origin [updated] tracked
+bookmark: feat@origin [updated] tracked
+Abandoned 2 commits
+Rebased 3 descendant commits.
+Working copy  (@) now at: abcdef12 12345678 (conflict) child
+New conflicts appeared in 1 commits:
+";
+        let summary = parse_fetch_summary("", stderr);
+        assert_eq!(summary.bookmarks_updated, 2);
+        assert_eq!(summary.commits_abandoned, 2);
+        assert_eq!(summary.commits_rebased, 3);
+        assert_eq!(summary.conflicts_introduced, 1);
+        assert!(summary.working_copy_updated);
+        assert!(!summary.nothing_changed);
+        assert_eq!(
+            summary.format_note("g/r"),
+            "Fetched g/r: 2 bookmarks updated, 2 abandoned, 3 rebased, 1 new conflict, working copy updated"
+        );
+
+        let noop = parse_fetch_summary("", "Fetching from Git remotes: origin\nNothing changed.\n");
+        assert!(noop.nothing_changed);
+        assert_eq!(noop.format_note("g/r"), "Fetched g/r: nothing changed");
+
+        let op_log = "\
+1000\tsnapshot working copy
+900\tfetch from git remote(s) origin
+500\tfetch from git remote into empty repo
+100\tadd workspace 'default'
+";
+        assert_eq!(parse_op_log_fetched_at(op_log), Some(900));
+        assert_eq!(parse_op_log_fetched_at("100\tsnapshot\n"), None);
+    }
+
+    #[tokio::test]
+    async fn fetch_updates_behind_parses_rebase_and_tracks_freshness() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path(), "");
+        with_test_env(&env, || async {
+            let remote = dir.path().join("remote.git");
+            run_git_test(
+                dir.path(),
+                &["init", "--bare", "-b", "main", remote.to_str().unwrap()],
+            );
+            let seed = dir.path().join("seed");
+            std::fs::create_dir_all(&seed).unwrap();
+            run_git_test(&seed, &["init", "-b", "main"]);
+            std::fs::write(seed.join("a.txt"), "base\n").unwrap();
+            run_git_test(&seed, &["add", "."]);
+            run_git_test(&seed, &["commit", "-m", "initial"]);
+            run_git_test(
+                &seed,
+                &["remote", "add", "origin", remote.to_str().unwrap()],
+            );
+            run_git_test(&seed, &["push", "-u", "origin", "main"]);
+
+            let repo = dir.path().join("g").join("fetchrepo");
+            std::fs::create_dir_all(repo.parent().unwrap()).unwrap();
+            run_jj_test(
+                dir.path(),
+                &env,
+                &[
+                    "git",
+                    "clone",
+                    remote.to_str().unwrap(),
+                    repo.to_str().unwrap(),
+                ],
+            );
+
+            // Track a feat bookmark, push it, and build a local child on top.
+            run_jj_test(&repo, &env, &["new", "main@origin", "-m", "feat"]);
+            std::fs::write(repo.join("a.txt"), "feat change\n").unwrap();
+            run_jj_test(&repo, &env, &["bookmark", "create", "feat", "-r", "@"]);
+            run_jj_test(&repo, &env, &["git", "push", "--bookmark", "feat"]);
+            run_jj_test(&repo, &env, &["new", "feat", "-m", "child"]);
+            std::fs::write(repo.join("a.txt"), "child change\n").unwrap();
+            run_jj_test(&repo, &env, &["status"]);
+
+            // Force-push amended conflicting feat and advance main on the remote.
+            run_git_test(&seed, &["fetch", "origin", "feat:feat"]);
+            run_git_test(&seed, &["checkout", "feat"]);
+            std::fs::write(seed.join("a.txt"), "remote amended conflict\n").unwrap();
+            run_git_test(&seed, &["add", "."]);
+            run_git_test(&seed, &["commit", "--amend", "-m", "amended feat"]);
+            run_git_test(&seed, &["push", "--force", "origin", "feat"]);
+            run_git_test(&seed, &["checkout", "main"]);
+            std::fs::write(seed.join("m.txt"), "main advance\n").unwrap();
+            run_git_test(&seed, &["add", "."]);
+            run_git_test(&seed, &["commit", "-m", "main advance"]);
+            run_git_test(&seed, &["push", "origin", "main"]);
+
+            // Add a second workspace sharing the same .jj/repo.
+            let ws2 = dir.path().join("g").join("fetchrepo-ws2");
+            run_jj_test(&repo, &env, &["workspace", "add", ws2.to_str().unwrap()]);
+
+            // fetch_all skips jj repos when fetch_fleet = false.
+            let cfg_skip = std::sync::Arc::new(jj_cfg(dir.path(), JjSnapshotMode::Unrecorded));
+            let skip_report =
+                crate::probe::fetch_all(cfg_skip, vec![repo.clone(), ws2.clone()]).await;
+            assert_eq!(skip_report.attempted, 0);
+            assert_eq!(skip_report.skipped_jj, 1);
+
+            // Direct single-repo fetch updates refs, parses rebase/conflict/wc, and records timestamp.
+            let summary = fetch(&repo, Duration::from_secs(30)).await.unwrap();
+            assert!(summary.bookmarks_updated >= 2, "{summary:?}");
+            assert!(summary.commits_rebased >= 1, "{summary:?}");
+            assert!(summary.conflicts_introduced >= 1, "{summary:?}");
+            assert!(summary.working_copy_updated, "{summary:?}");
+
+            let repo_id = resolve_repo_dir(&repo).unwrap();
+            let first_fetched = crate::cache::jj_fetched_at(&repo_id);
+            assert!(first_fetched.is_some());
+
+            // Behind count reflects the newly fetched main@origin commit.
+            let cfg = jj_cfg(dir.path(), JjSnapshotMode::Unrecorded);
+            let refs = probe_refs(&repo, &cfg).await.unwrap();
+            assert_eq!(refs.jj.as_ref().unwrap().behind, Some(1));
+            assert!(refs.fetched_at.is_some());
+
+            // No-op fetch still succeeds and keeps fetched_at populated.
+            let noop = fetch(&repo, Duration::from_secs(30)).await.unwrap();
+            assert!(noop.nothing_changed, "{noop:?}");
+            assert!(crate::cache::jj_fetched_at(&repo_id).unwrap() >= first_fetched.unwrap());
+
+            // fetch_all with fetch_fleet = true deduplicates both sibling workspaces.
+            let mut cfg_opt_in = jj_cfg(dir.path(), JjSnapshotMode::Unrecorded);
+            cfg_opt_in.jj.fetch_fleet = true;
+            let opt_in_report =
+                crate::probe::fetch_all(std::sync::Arc::new(cfg_opt_in), vec![repo.clone(), ws2])
+                    .await;
+            assert_eq!(opt_in_report.attempted, 1);
+            assert_eq!(opt_in_report.failed, 0);
+            assert_eq!(opt_in_report.skipped_jj, 0);
         })
         .await;
     }

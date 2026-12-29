@@ -69,6 +69,7 @@ pub struct Timings {
     pub work_cached: usize,
     pub fetched: usize,
     pub fetch_failed: usize,
+    pub fetch_skipped_jj: usize,
 }
 
 pub struct Fleet {
@@ -104,7 +105,7 @@ pub enum WorkOutcome {
 /// Tier 1 for one repo using a precomputed shared jj repo snapshot when
 /// available. On failure the cached values are carried forward, since a stale
 /// row beats a blank one.
-async fn fill_refs_with_shared(
+pub(crate) async fn fill_refs_with_shared(
     status: &mut RepoStatus,
     cfg: &Config,
     cached: Option<&RepoStatus>,
@@ -162,7 +163,7 @@ fn work_expired(prev: &RepoStatus, cfg: &Config, now: i64) -> bool {
 ///
 /// `force` skips that reuse. The watcher passes it, because a filesystem event
 /// is direct evidence the working tree moved — evidence the key cannot carry.
-async fn fill_work(
+pub(crate) async fn fill_work(
     status: &mut RepoStatus,
     cfg: &Config,
     cached: Option<&RepoStatus>,
@@ -451,6 +452,13 @@ pub struct FetchReport {
     pub attempted: usize,
     /// How many of those failed -- unreachable, needed credentials, timed out.
     pub failed: usize,
+    /// Unique jj repos skipped because `[jj] fetch_fleet` is false.
+    pub skipped_jj: usize,
+}
+
+enum FetchTarget {
+    Git(PathBuf),
+    Jj(PathBuf),
 }
 
 /// Fetch every one of these repos that has a remote, bounded by
@@ -467,32 +475,62 @@ pub struct FetchReport {
 /// as they already were, which is strictly better than abandoning the sweep.
 pub async fn fetch_all(cfg: Arc<Config>, roots: Vec<PathBuf>) -> FetchReport {
     let jj_enabled = cfg.jj.enabled;
-    let with_remotes: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
-        roots
-            .into_iter()
-            .filter(|root| !(jj_enabled && root.join(".jj").exists()))
-            .filter(|root| git::quick_remote_url(root).is_some())
-            .collect()
+    let jj_fetch_fleet = cfg.jj.fetch_fleet;
+    let (targets, skipped_jj): (Vec<FetchTarget>, usize) = tokio::task::spawn_blocking(move || {
+        use std::collections::HashSet;
+
+        let mut targets = Vec::new();
+        let mut seen_jj_repos = HashSet::new();
+        let mut skipped_jj = 0usize;
+        for root in roots {
+            if jj_enabled && root.join(".jj").exists() {
+                if jj::quick_remote_url(&root).is_none() {
+                    continue;
+                }
+                let repo_id = jj::resolve_repo_dir(&root).unwrap_or_else(|_| root.clone());
+                if !seen_jj_repos.insert(repo_id) {
+                    continue;
+                }
+                if jj_fetch_fleet {
+                    targets.push(FetchTarget::Jj(root));
+                } else {
+                    skipped_jj += 1;
+                }
+            } else if git::quick_remote_url(&root).is_some() {
+                targets.push(FetchTarget::Git(root));
+            }
+        }
+        (targets, skipped_jj)
     })
     .await
     .unwrap_or_default();
 
-    if with_remotes.is_empty() {
-        return FetchReport::default();
+    if targets.is_empty() {
+        return FetchReport {
+            skipped_jj,
+            ..FetchReport::default()
+        };
     }
 
     let timeout = cfg.remote_timeout();
     let limit = Arc::new(Semaphore::new(cfg.remote.concurrency.max(1)));
     let failed = Arc::new(AtomicUsize::new(0));
+    let attempted = targets.len();
     let mut set = JoinSet::new();
 
-    for root in &with_remotes {
-        let root = root.clone();
+    for target in targets {
         let limit = limit.clone();
         let failed = failed.clone();
         set.spawn(async move {
             let _permit = limit.acquire().await;
-            if let Err(err) = git::fetch(&root, timeout).await {
+            let res = match target {
+                FetchTarget::Git(ref root) => git::fetch(root, timeout).await,
+                FetchTarget::Jj(ref root) => jj::fetch(root, timeout).await.map(|_| ()),
+            };
+            if let Err(err) = res {
+                let root = match &target {
+                    FetchTarget::Git(r) | FetchTarget::Jj(r) => r,
+                };
                 tracing::debug!(
                     repo = %root.display(),
                     error = %format!("{err:#}"),
@@ -505,8 +543,9 @@ pub async fn fetch_all(cfg: Arc<Config>, roots: Vec<PathBuf>) -> FetchReport {
     while set.join_next().await.is_some() {}
 
     FetchReport {
-        attempted: with_remotes.len(),
+        attempted,
         failed: failed.load(Ordering::Relaxed),
+        skipped_jj,
     }
 }
 
@@ -606,6 +645,7 @@ pub async fn sweep_with_cache(
         timings.fetch = t0.elapsed();
         timings.fetched = report.attempted;
         timings.fetch_failed = report.failed;
+        timings.fetch_skipped_jj = report.skipped_jj;
         emit(
             &tx,
             Event::Phase {

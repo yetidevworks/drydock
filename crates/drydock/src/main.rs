@@ -156,7 +156,24 @@ fn announce_fetch(fetch: &Fetch) {
 /// reports whatever its last fetch left, and silently passing that off as
 /// checked is the thing this whole flag exists to stop.
 fn print_fetch_note(timings: &probe::Timings) {
+    if timings.fetched == 0 && timings.fetch_skipped_jj == 0 {
+        return;
+    }
+    let skipped = if timings.fetch_skipped_jj > 0 {
+        format!(
+            "skipped {} jj repo{} (set [jj] fetch_fleet = true to include)",
+            timings.fetch_skipped_jj,
+            if timings.fetch_skipped_jj == 1 {
+                ""
+            } else {
+                "s"
+            }
+        )
+    } else {
+        String::new()
+    };
     if timings.fetched == 0 {
+        eprintln!("drydock: {skipped}");
         return;
     }
     let failed = if timings.fetch_failed > 0 {
@@ -167,8 +184,13 @@ fn print_fetch_note(timings: &probe::Timings) {
     } else {
         String::new()
     };
+    let tail = if skipped.is_empty() {
+        String::new()
+    } else {
+        format!("; {skipped}")
+    };
     eprintln!(
-        "drydock: fetched {} repos in {}{failed}",
+        "drydock: fetched {} repos in {}{failed}{tail}",
         timings.fetched,
         fmt::duration(timings.fetch)
     );
@@ -669,6 +691,12 @@ async fn cmd_scan_one(
             println!(
                 "The fetch failed for {}, which shows its last known counts.",
                 count_of("repo", report.failed)
+            );
+        }
+        if report.skipped_jj > 0 {
+            println!(
+                "Skipped {} (set [jj] fetch_fleet = true to include).",
+                count_of("jj repo", report.skipped_jj)
             );
         }
     }

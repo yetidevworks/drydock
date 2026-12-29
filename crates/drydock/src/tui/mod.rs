@@ -577,6 +577,8 @@ enum Input {
     AutoFetch,
     /// Git answering the history view.
     History(Box<history::Loaded>),
+    /// A status message raised by a background task (e.g. a fetch summary).
+    Notify(String),
     Tick,
 }
 
@@ -763,22 +765,32 @@ async fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut A
                 dirty = true;
             }
             Input::AutoFetch => {
-                let roots: Vec<PathBuf> = app
-                    .repos
-                    .iter()
-                    .filter(|r| !is_jj_repo(&app.cfg, r))
-                    .filter(|r| {
-                        r.refs
-                            .as_ref()
-                            .and_then(|refs| refs.remote_url.as_ref())
-                            .is_some()
-                    })
-                    .map(|r| r.root.clone())
-                    .collect();
-                if !roots.is_empty() {
-                    app.notify(format!("Fetching {} repos in the background", roots.len()));
-                    spawn_fetch(app, &tx, roots);
+                let plan = collect_bulk_fetch_targets(app, 0..app.repos.len());
+                if !plan.roots.is_empty() {
+                    if plan.skipped_jj > 0 {
+                        app.notify(format!(
+                            "Fetching {} repos in the background (skipped {} jj)",
+                            plan.roots.len(),
+                            plan.skipped_jj
+                        ));
+                    } else {
+                        app.notify(format!(
+                            "Fetching {} repos in the background",
+                            plan.roots.len()
+                        ));
+                    }
+                    spawn_fetch(app, &tx, plan.roots);
+                } else if plan.skipped_jj > 0 {
+                    app.notify(format!(
+                        "Skipped {} jj repo{} (set [jj] fetch_fleet = true to include)",
+                        plan.skipped_jj,
+                        if plan.skipped_jj == 1 { "" } else { "s" }
+                    ));
                 }
+                dirty = true;
+            }
+            Input::Notify(msg) => {
+                app.notify(msg);
                 dirty = true;
             }
         }
@@ -1507,13 +1519,59 @@ fn is_jj_repo(cfg: &Config, repo: &RepoStatus) -> bool {
     repo.vcs.is_jj() || (cfg.jj.enabled && repo.root.join(".jj").exists())
 }
 
+/// Plan for a bulk fetch (`F`, `ctrl-f`, `AutoFetch`): deduplicated roots to
+/// fetch plus the number of unique jj repos skipped due to `fetch_fleet = false`.
+#[derive(Debug, PartialEq, Eq)]
+struct BulkFetchPlan {
+    roots: Vec<PathBuf>,
+    skipped_jj: usize,
+}
+
+fn jj_repo_id_for(repo: &RepoStatus) -> PathBuf {
+    repo.refs
+        .as_ref()
+        .and_then(|r| r.jj.as_ref())
+        .map(|j| j.repo_id.clone())
+        .or_else(|| crate::jj::resolve_repo_dir(&repo.root).ok())
+        .unwrap_or_else(|| repo.root.clone())
+}
+
+fn collect_bulk_fetch_targets(app: &App, indices: impl Iterator<Item = usize>) -> BulkFetchPlan {
+    let mut roots = Vec::new();
+    let mut seen_jj_repos = std::collections::HashSet::new();
+    let mut skipped_jj = 0usize;
+
+    for idx in indices {
+        let r = &app.repos[idx];
+        let has_remote = r
+            .refs
+            .as_ref()
+            .and_then(|refs| refs.remote_url.as_ref())
+            .is_some();
+        if !has_remote {
+            continue;
+        }
+        if is_jj_repo(&app.cfg, r) {
+            let repo_id = jj_repo_id_for(r);
+            if !seen_jj_repos.insert(repo_id) {
+                continue;
+            }
+            if app.cfg.jj.fetch_fleet {
+                roots.push(r.root.clone());
+            } else {
+                skipped_jj += 1;
+            }
+        } else {
+            roots.push(r.root.clone());
+        }
+    }
+
+    BulkFetchPlan { roots, skipped_jj }
+}
+
 /// Fetch one repo, then re-probe it so the behind count updates.
 fn fetch_selected(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
     let Some(repo) = app.current() else { return };
-    if is_jj_repo(&app.cfg, repo) {
-        app.notify("Fetch is not yet enabled for jj repos (run `jj git fetch --all-remotes`)");
-        return;
-    }
     if repo
         .refs
         .as_ref()
@@ -1525,48 +1583,42 @@ fn fetch_selected(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
     }
     let root = repo.root.clone();
     let slug = repo.slug();
+    let is_jj = is_jj_repo(&app.cfg, repo);
     app.notify(format!("Fetching {slug}"));
-    spawn_fetch(app, tx, vec![root]);
+    if is_jj {
+        spawn_fetch_jj_single(app, tx, root, slug);
+    } else {
+        spawn_fetch(app, tx, vec![root]);
+    }
 }
 
 /// Fetch everything currently on screen. Bounded by the configured concurrency,
 /// because this is the one operation here that touches the network.
 fn fetch_visible(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
-    let mut skipped_jj = 0usize;
-    let roots: Vec<PathBuf> = app
-        .visible
-        .iter()
-        .map(|i| &app.repos[*i])
-        .filter(|r| {
-            if is_jj_repo(&app.cfg, r) {
-                skipped_jj += 1;
-                return false;
-            }
-            r.refs
-                .as_ref()
-                .and_then(|refs| refs.remote_url.as_ref())
-                .is_some()
-        })
-        .map(|r| r.root.clone())
-        .collect();
+    let plan = collect_bulk_fetch_targets(app, app.visible.iter().copied());
 
-    if roots.is_empty() {
-        if skipped_jj > 0 {
-            app.notify("Fetch is not yet enabled for jj repos");
+    if plan.roots.is_empty() {
+        if plan.skipped_jj > 0 {
+            app.notify(format!(
+                "Skipped {} jj repo{} (set [jj] fetch_fleet = true to include)",
+                plan.skipped_jj,
+                if plan.skipped_jj == 1 { "" } else { "s" }
+            ));
         } else {
             app.notify("Nothing on screen has a remote");
         }
         return;
     }
-    if skipped_jj > 0 {
+    if plan.skipped_jj > 0 {
         app.notify(format!(
-            "Fetching {} repos (skipped {skipped_jj} jj)",
-            roots.len()
+            "Fetching {} repos (skipped {} jj)",
+            plan.roots.len(),
+            plan.skipped_jj
         ));
     } else {
-        app.notify(format!("Fetching {} repos", roots.len()));
+        app.notify(format!("Fetching {} repos", plan.roots.len()));
     }
-    spawn_fetch(app, tx, roots);
+    spawn_fetch(app, tx, plan.roots);
 }
 
 /// Fetch every repo in the fleet, filters and scrolling irrelevant.
@@ -1577,59 +1629,164 @@ fn fetch_visible(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
 /// scrolled to, and haven't thought about is where an unnoticed upstream
 /// change sits. This is the one that checks those.
 fn fetch_fleet(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
-    let roots = fleet_roots(app);
-    if roots.is_empty() {
-        app.notify("Nothing in the fleet has a remote");
+    let plan = collect_bulk_fetch_targets(app, 0..app.repos.len());
+    if plan.roots.is_empty() {
+        if plan.skipped_jj > 0 {
+            app.notify(format!(
+                "Skipped {} jj repo{} (set [jj] fetch_fleet = true to include)",
+                plan.skipped_jj,
+                if plan.skipped_jj == 1 { "" } else { "s" }
+            ));
+        } else {
+            app.notify("Nothing in the fleet has a remote");
+        }
         return;
     }
-    app.notify(format!(
-        "Fetching all {} repos with a remote, rows update as they land",
-        roots.len()
-    ));
-    spawn_fetch(app, tx, roots);
+    if plan.skipped_jj > 0 {
+        app.notify(format!(
+            "Fetching {} repos (skipped {} jj; set [jj] fetch_fleet = true to include)",
+            plan.roots.len(),
+            plan.skipped_jj
+        ));
+    } else {
+        app.notify(format!(
+            "Fetching all {} repos with a remote, rows update as they land",
+            plan.roots.len()
+        ));
+    }
+    spawn_fetch(app, tx, plan.roots);
 }
 
 /// Every repo with a remote, `app.visible` deliberately not consulted.
+#[cfg(test)]
 fn fleet_roots(app: &App) -> Vec<PathBuf> {
-    app.repos
-        .iter()
-        .filter(|r| !is_jj_repo(&app.cfg, r))
-        .filter(|r| {
-            r.refs
-                .as_ref()
-                .and_then(|refs| refs.remote_url.as_ref())
-                .is_some()
-        })
-        .map(|r| r.root.clone())
-        .collect()
+    collect_bulk_fetch_targets(app, 0..app.repos.len()).roots
+}
+
+fn collect_jj_siblings(app: &App, root: &std::path::Path) -> Vec<RepoStatus> {
+    let target_repo_id = app
+        .by_root
+        .get(root)
+        .map(|&i| jj_repo_id_for(&app.repos[i]))
+        .or_else(|| crate::jj::resolve_repo_dir(root).ok());
+    if let Some(repo_id) = target_repo_id {
+        let siblings: Vec<RepoStatus> = app
+            .repos
+            .iter()
+            .filter(|r| {
+                r.refs
+                    .as_ref()
+                    .and_then(|refs| refs.jj.as_ref())
+                    .is_some_and(|j| j.repo_id == repo_id)
+            })
+            .cloned()
+            .collect();
+        if !siblings.is_empty() {
+            return siblings;
+        }
+    }
+    app.by_root
+        .get(root)
+        .map(|&i| vec![app.repos[i].clone()])
+        .unwrap_or_default()
+}
+
+async fn reprobe_jj_siblings(
+    cfg: &Arc<Config>,
+    tx: &mpsc::UnboundedSender<Input>,
+    representative: &std::path::Path,
+    siblings: Vec<RepoStatus>,
+    force_work: bool,
+) {
+    let shared = crate::jj::probe_shared_repo(representative, cfg)
+        .await
+        .map_err(|e| format!("{e:#}"));
+    let unlimited = tokio::sync::Semaphore::new(1);
+    for previous in siblings {
+        let mut status = RepoStatus::new(
+            previous.root.clone(),
+            previous.group.clone(),
+            previous.name.clone(),
+        );
+        status.vcs = crate::model::VcsKind::Jj;
+        status.hold = previous.hold.clone();
+        if probe::fill_refs_with_shared(&mut status, cfg, Some(&previous), Some(&shared)).await {
+            probe::fill_work(
+                &mut status,
+                cfg,
+                Some(&previous),
+                Tier::Full,
+                force_work,
+                &unlimited,
+            )
+            .await;
+            let _ = tx.send(Input::Probe(probe::Event::Work(Box::new(status))));
+        } else {
+            let _ = tx.send(Input::Probe(probe::Event::Refs(Box::new(status))));
+        }
+    }
+}
+
+fn spawn_fetch_jj_single(
+    app: &App,
+    tx: &mpsc::UnboundedSender<Input>,
+    root: PathBuf,
+    slug: String,
+) {
+    let cfg = app.cfg.clone();
+    let tx = tx.clone();
+    let siblings = collect_jj_siblings(app, &root);
+    let timeout = cfg.remote_timeout();
+    tokio::spawn(async move {
+        match crate::jj::fetch(&root, timeout).await {
+            Ok(summary) => {
+                let _ = tx.send(Input::Notify(summary.format_note(&slug)));
+                reprobe_jj_siblings(&cfg, &tx, &root, siblings, summary.working_copy_updated).await;
+            }
+            Err(err) => {
+                tracing::debug!(repo = %root.display(), error = %format!("{err:#}"), "jj fetch failed");
+                let _ = tx.send(Input::Notify(format!("Fetch failed for {slug}: {err:#}")));
+            }
+        }
+    });
 }
 
 fn spawn_fetch(app: &App, tx: &mpsc::UnboundedSender<Input>, roots: Vec<PathBuf>) {
     let cfg = app.cfg.clone();
     let tx = tx.clone();
-    // The current rows come along as the cache, so re-probing after a fetch
-    // updates the tracking counts without discarding working-tree numbers.
-    let known: HashMap<PathBuf, RepoStatus> = roots
-        .iter()
-        .filter_map(|root| {
-            app.by_root
-                .get(root)
-                .map(|&i| (root.clone(), app.repos[i].clone()))
-        })
-        .filter(|(_, r)| !is_jj_repo(&cfg, r))
-        .collect();
+
+    let mut git_targets: Vec<RepoStatus> = Vec::new();
+    let mut jj_targets: Vec<(PathBuf, Vec<RepoStatus>)> = Vec::new();
+    let mut seen_jj_repos = std::collections::HashSet::new();
+
+    for root in roots {
+        let Some(&i) = app.by_root.get(&root) else {
+            continue;
+        };
+        let repo = &app.repos[i];
+        if is_jj_repo(&cfg, repo) {
+            let repo_id = jj_repo_id_for(repo);
+            if seen_jj_repos.insert(repo_id) {
+                let siblings = collect_jj_siblings(app, &root);
+                jj_targets.push((root, siblings));
+            }
+        } else {
+            git_targets.push(repo.clone());
+        }
+    }
 
     tokio::spawn(async move {
         let timeout = cfg.remote_timeout();
         let limit = Arc::new(tokio::sync::Semaphore::new(cfg.remote.concurrency.max(1)));
         let mut set = tokio::task::JoinSet::new();
 
-        for (root, previous) in known {
+        for previous in git_targets {
             let cfg = cfg.clone();
             let tx = tx.clone();
             let limit = limit.clone();
             set.spawn(async move {
                 let _permit = limit.acquire().await;
+                let root = previous.root.clone();
                 if let Err(err) = git::fetch(&root, timeout).await {
                     tracing::debug!(repo = %root.display(), error = %format!("{err:#}"), "fetch failed");
                 }
@@ -1639,10 +1796,30 @@ fn spawn_fetch(app: &App, tx: &mpsc::UnboundedSender<Input>, roots: Vec<PathBuf>
                     name: previous.name.clone(),
                     vcs: previous.vcs,
                 };
-                let status = probe::probe_one(&d, &cfg, Some(&previous), Tier::Refs, false).await;
+                let mut status =
+                    probe::probe_one(&d, &cfg, Some(&previous), Tier::Refs, false).await;
+                status.hold = previous.hold;
                 let _ = tx.send(Input::Probe(probe::Event::Refs(Box::new(status))));
             });
         }
+
+        for (root, siblings) in jj_targets {
+            let cfg = cfg.clone();
+            let tx = tx.clone();
+            let limit = limit.clone();
+            set.spawn(async move {
+                let _permit = limit.acquire().await;
+                let force_work = match crate::jj::fetch(&root, timeout).await {
+                    Ok(summary) => summary.working_copy_updated,
+                    Err(err) => {
+                        tracing::debug!(repo = %root.display(), error = %format!("{err:#}"), "jj fetch failed");
+                        false
+                    }
+                };
+                reprobe_jj_siblings(&cfg, &tx, &root, siblings, force_work).await;
+            });
+        }
+
         while set.join_next().await.is_some() {}
     });
 }
@@ -2568,20 +2745,38 @@ mod tests {
             jj: None,
         });
 
-        // Bulk fetch skips jj repos.
-        assert_eq!(fleet_roots(&app), vec![PathBuf::from("/p/g/r1")]);
+        // Bulk fetch skips jj repos by default when fetch_fleet = false.
+        let plan = collect_bulk_fetch_targets(&app, 0..app.repos.len());
+        assert_eq!(plan.roots, vec![PathBuf::from("/p/g/r1")]);
+        assert_eq!(plan.skipped_jj, 1);
 
-        // Single-repo `f` on jj repo notifies instead of spawning git fetch.
+        // Single-repo `f` on jj repo starts fetching instead of refusing.
         let (tx, _rx) = mpsc::unbounded_channel();
         app.selected = 0;
         fetch_selected(&mut app, &tx);
         assert!(
             app.active_message()
                 .unwrap_or_default()
-                .contains("Fetch is not yet enabled for jj repos"),
+                .contains("Fetching g/r0"),
             "{:?}",
             app.active_message()
         );
+
+        // Opting in via fetch_fleet includes jj repos and deduplicates siblings.
+        let mut ws2 = app.repos[0].clone();
+        ws2.root = PathBuf::from("/p/g/r0-ws2");
+        ws2.name = "r0-ws2".into();
+        let mut opt_in_cfg = (*app.cfg).clone();
+        opt_in_cfg.jj.fetch_fleet = true;
+        app.cfg = Arc::new(opt_in_cfg);
+        app.repos.push(ws2);
+        app.reindex();
+        let opt_in = collect_bulk_fetch_targets(&app, 0..app.repos.len());
+        assert_eq!(
+            opt_in.roots,
+            vec![PathBuf::from("/p/g/r0"), PathBuf::from("/p/g/r1")]
+        );
+        assert_eq!(opt_in.skipped_jj, 0);
 
         // `t` on non-colocated jj repo refuses cleanly when jj_client_command is unset.
         open_git_client(&mut app);
