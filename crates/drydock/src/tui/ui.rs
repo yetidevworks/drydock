@@ -524,7 +524,9 @@ fn render_table(f: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::from(""));
         // On a cold start there is nothing cached to show, so say what's
         // happening rather than leaving an empty box that reads as a hang.
-        lines.push(match app.activity_note() {
+        // Only when there are genuinely no repos yet: a filtered-empty table
+        // during a rescan or fetch is still a filter mismatch.
+        lines.push(match app.sweep_note().filter(|_| app.repos.is_empty()) {
             Some(note) => Line::from(vec![
                 Span::styled(
                     format!("  {} ", app.spinner_frame()),
