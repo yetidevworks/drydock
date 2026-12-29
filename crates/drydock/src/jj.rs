@@ -640,6 +640,7 @@ pub(crate) struct JjSharedRepo {
     pub(crate) conflicted_bookmarks: u32,
     pub(crate) all_tags: Vec<TagInfo>,
     pub(crate) newest_tag: Option<TagInfo>,
+    pub(crate) newest_tag_orphaned: bool,
 }
 
 /// Compute repo-wide state once for a canonical jj repository.
@@ -759,6 +760,30 @@ pub(crate) async fn probe_shared_repo(
     let conflicted_bookmarks = parse_conflicted_bookmarks(&bm_conflict_raw);
     let (all_tags, newest_tag) = parse_all_tags(&tags_raw, &tag_pattern);
 
+    // Check whether the newest tag is orphaned once per canonical repo: no
+    // bookmark, remote bookmark, working copy, or descendant commit reaches it.
+    let newest_tag_orphaned = if let Some(newest) = &newest_tag {
+        let tag_expr = format!("tags(exact:\"{}\")", escape_jj_string(&newest.name));
+        let revset = format!(
+            "({tag_expr}:: & (bookmarks() | remote_bookmarks() | working_copies())) | ({tag_expr}:: ~ {tag_expr})"
+        );
+        let args = with_view(&[
+            "log",
+            "--no-graph",
+            "-r",
+            &revset,
+            "-T",
+            r#"commit_id ++ "\n""#,
+        ]);
+        let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+        match try_jj(representative_root, &refs).await {
+            Some(out) => out.trim().is_empty(),
+            None => false,
+        }
+    } else {
+        false
+    };
+
     Ok(JjSharedRepo {
         repo_id,
         remote_url,
@@ -770,6 +795,7 @@ pub(crate) async fn probe_shared_repo(
         conflicted_bookmarks,
         all_tags,
         newest_tag,
+        newest_tag_orphaned,
     })
 }
 
@@ -888,7 +914,7 @@ pub(crate) async fn probe_workspace_refs(
 
     // Only evaluate `heads(::@ & <tag_rev>)..@` when a tag is actually reachable:
     // in jj, `empty_set..@` expands to `::@`.
-    let (commits_since_tag, since_tag_subjects) = if described_tag.is_some() {
+    let (commits_since_tag, since_tag_subjects) = if let Some(tag) = &described_tag {
         let range = format!("(heads(::@ & {tag_rev})..@) ~ empty() ~ merges()");
         let args = with_view(&[
             "log",
@@ -901,12 +927,51 @@ pub(crate) async fn probe_workspace_refs(
         let refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let body = run_jj(root, &refs).await?;
         let lines: Vec<String> = body.lines().map(ToOwned::to_owned).collect();
-        let count = lines.len() as u32;
+        let mut count = lines.len() as u32;
         let subjects = lines.into_iter().take(cfg.release.max_subjects).collect();
+
+        // Discounting merges is right for a git-flow back-merge, but a merge
+        // that is the only commit after the tag and genuinely changes the tree
+        // must still count as needing a release.
+        if count == 0 {
+            let merge_revset = format!("(heads(::@ & {tag_rev})..@) & merges()");
+            let m_args = with_view(&[
+                "log",
+                "--no-graph",
+                "-r",
+                &merge_revset,
+                "-T",
+                r#"commit_id ++ "\n""#,
+            ]);
+            let m_refs: Vec<&str> = m_args.iter().map(String::as_str).collect();
+            let merges_raw = run_jj(root, &m_refs).await?;
+            if !merges_raw.trim().is_empty() {
+                let tag_expr = format!("tags(exact:\"{}\")", escape_jj_string(&tag.name));
+                let d_args = with_view(&["diff", "--from", &tag_expr, "--to", "@", "--summary"]);
+                let d_refs: Vec<&str> = d_args.iter().map(String::as_str).collect();
+                let diff_raw = run_jj(root, &d_refs).await?;
+                if !diff_raw.trim().is_empty() {
+                    let all_range = format!("(heads(::@ & {tag_rev})..@) ~ empty()");
+                    let a_args = with_view(&[
+                        "log",
+                        "--no-graph",
+                        "-r",
+                        &all_range,
+                        "-T",
+                        r#"commit_id ++ "\n""#,
+                    ]);
+                    let a_refs: Vec<&str> = a_args.iter().map(String::as_str).collect();
+                    let all_raw = run_jj(root, &a_refs).await?;
+                    count = all_raw.lines().filter(|l| !l.trim().is_empty()).count() as u32;
+                }
+            }
+        }
         (Some(count), subjects)
     } else {
         (None, Vec::new())
     };
+
+    let tags_orphaned = described_tag.is_none() && shared.newest_tag_orphaned;
 
     let mut refs = RefsInfo {
         head,
@@ -918,7 +983,7 @@ pub(crate) async fn probe_workspace_refs(
         described_tag,
         commits_since_tag,
         since_tag_subjects,
-        tags_orphaned: false,
+        tags_orphaned,
         index_mtime: None,
         fetched_at: shared.fetched_at,
         remote_url: shared.remote_url.clone(),
@@ -2172,6 +2237,304 @@ auto-update-stale = true
                     assert_eq!(after.members, vec![main_c]);
                 })
                 .await
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn release_parity_back_merge_tree_diff_multi_tags_off_branch_orphaned_and_changelog() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path(), "");
+        with_test_env(&env, || async {
+            let cfg = jj_cfg(dir.path(), JjSnapshotMode::Unrecorded);
+
+            // 1. Git-flow back-merge (empty tree diff after tag) -> Released (0).
+            let bm = dir.path().join("g").join("backmerge");
+            std::fs::create_dir_all(&bm).unwrap();
+            run_jj_test(&bm, &env, &["git", "init", "--no-colocate"]);
+            std::fs::write(bm.join("a.txt"), "a\n").unwrap();
+            run_jj_test(&bm, &env, &["describe", "-m", "initial"]);
+            run_jj_test(&bm, &env, &["new", "-m", "the work"]);
+            std::fs::write(bm.join("b.txt"), "b\n").unwrap();
+            run_jj_test(&bm, &env, &["bookmark", "create", "develop", "-r", "@"]);
+            // Merge into main-line and tag v1.0.0.
+            run_jj_test(
+                &bm,
+                &env,
+                &["new", "develop-", "develop", "-m", "release v1.0.0"],
+            );
+            run_jj_test(&bm, &env, &["tag", "set", "v1.0.0", "-r", "@"]);
+            // Back-merge tag into develop with identical tree.
+            run_jj_test(
+                &bm,
+                &env,
+                &[
+                    "new",
+                    "develop",
+                    "tags(exact:\"v1.0.0\")",
+                    "-m",
+                    "back-merge",
+                ],
+            );
+
+            // 2. Merge changing the tree -> NeedsRelease (> 0).
+            let mt = dir.path().join("g").join("mergetree");
+            std::fs::create_dir_all(&mt).unwrap();
+            run_jj_test(&mt, &env, &["git", "init", "--no-colocate"]);
+            std::fs::write(mt.join("a.txt"), "a\n").unwrap();
+            run_jj_test(&mt, &env, &["describe", "-m", "initial"]);
+            run_jj_test(&mt, &env, &["tag", "set", "v1.0.0", "-r", "@"]);
+            run_jj_test(
+                &mt,
+                &env,
+                &["new", "tags(exact:\"v1.0.0\")", "-m", "hotfix"],
+            );
+            std::fs::write(mt.join("fix.txt"), "fix\n").unwrap();
+            run_jj_test(&mt, &env, &["bookmark", "create", "hotfix", "-r", "@"]);
+            // Merge commit itself carries the combined tree difference vs v1.0.0.
+            run_jj_test(
+                &mt,
+                &env,
+                &[
+                    "new",
+                    "tags(exact:\"v1.0.0\")",
+                    "hotfix",
+                    "-m",
+                    "merge hotfix",
+                ],
+            );
+            std::fs::write(mt.join("extra.txt"), "merge edit\n").unwrap();
+            run_jj_test(&mt, &env, &["status"]);
+
+            // 3. Commits after a back-merge still count with exact subject.
+            let ab = dir.path().join("g").join("afterbm");
+            std::fs::create_dir_all(&ab).unwrap();
+            run_jj_test(&ab, &env, &["git", "init", "--no-colocate"]);
+            std::fs::write(ab.join("a.txt"), "a\n").unwrap();
+            run_jj_test(&ab, &env, &["describe", "-m", "initial"]);
+            run_jj_test(&ab, &env, &["tag", "set", "v1.0.0", "-r", "@"]);
+            run_jj_test(&ab, &env, &["new", "tags(exact:\"v1.0.0\")", "-m", "side"]);
+            run_jj_test(
+                &ab,
+                &env,
+                &[
+                    "new",
+                    "tags(exact:\"v1.0.0\")",
+                    "description(substring:\"side\")",
+                    "-m",
+                    "back-merge",
+                ],
+            );
+            run_jj_test(&ab, &env, &["new", "-m", "genuine fix after release"]);
+            std::fs::write(ab.join("c.txt"), "c\n").unwrap();
+            run_jj_test(&ab, &env, &["status"]);
+
+            // 4. Multiple newest tags after a merge -> deterministic described_tag.
+            let multi = dir.path().join("g").join("multi");
+            std::fs::create_dir_all(&multi).unwrap();
+            run_jj_test(&multi, &env, &["git", "init", "--no-colocate"]);
+            std::fs::write(multi.join("a.txt"), "a\n").unwrap();
+            run_jj_test(&multi, &env, &["describe", "-m", "base"]);
+            run_jj_test(&multi, &env, &["new", "-m", "branch 1"]);
+            std::fs::write(multi.join("1.txt"), "1\n").unwrap();
+            run_jj_test(&multi, &env, &["tag", "set", "v1.0.0", "-r", "@"]);
+            run_jj_test(&multi, &env, &["new", "@-", "-m", "branch 2"]);
+            std::fs::write(multi.join("2.txt"), "2\n").unwrap();
+            run_jj_test(&multi, &env, &["tag", "set", "v2.0.0", "-r", "@"]);
+            run_jj_test(
+                &multi,
+                &env,
+                &[
+                    "new",
+                    "tags(exact:\"v1.0.0\")",
+                    "tags(exact:\"v2.0.0\")",
+                    "-m",
+                    "merge tags",
+                ],
+            );
+
+            // 5. Off-branch tag on sibling branch.
+            let off = dir.path().join("g").join("offbranch");
+            std::fs::create_dir_all(&off).unwrap();
+            run_jj_test(&off, &env, &["git", "init", "--no-colocate"]);
+            std::fs::write(off.join("a.txt"), "a\n").unwrap();
+            run_jj_test(&off, &env, &["describe", "-m", "base"]);
+            run_jj_test(&off, &env, &["new", "-m", "released"]);
+            std::fs::write(off.join("r.txt"), "r\n").unwrap();
+            run_jj_test(&off, &env, &["bookmark", "create", "main", "-r", "@"]);
+            run_jj_test(&off, &env, &["tag", "set", "v1.0.0", "-r", "@"]);
+            run_jj_test(
+                &off,
+                &env,
+                &[
+                    "new",
+                    "description(substring:\"base\")",
+                    "-m",
+                    "sibling work",
+                ],
+            );
+            std::fs::write(off.join("s.txt"), "s\n").unwrap();
+            run_jj_test(&off, &env, &["status"]);
+
+            // 6. Orphaned tag from a previous life (no bookmark, working copy, or descendant).
+            let orph = dir.path().join("g").join("orphaned");
+            std::fs::create_dir_all(&orph).unwrap();
+            run_jj_test(&orph, &env, &["git", "init", "--no-colocate"]);
+            std::fs::write(orph.join("old.txt"), "old\n").unwrap();
+            run_jj_test(&orph, &env, &["describe", "-m", "old life"]);
+            run_jj_test(&orph, &env, &["tag", "set", "v0.1.0", "-r", "@"]);
+            run_jj_test(
+                &orph,
+                &env,
+                &["new", "root()", "-m", "rewritten from scratch"],
+            );
+            std::fs::write(orph.join("new.txt"), "new\n").unwrap();
+            run_jj_test(&orph, &env, &["status"]);
+
+            // 7. Changelog detection.
+            let cl = dir.path().join("g").join("changelog");
+            std::fs::create_dir_all(&cl).unwrap();
+            run_jj_test(&cl, &env, &["git", "init", "--no-colocate"]);
+            std::fs::write(
+                cl.join("CHANGELOG.md"),
+                "# 2.0.0\n- New\n\n# 1.0.0\n- Init\n",
+            )
+            .unwrap();
+            run_jj_test(&cl, &env, &["describe", "-m", "init"]);
+            run_jj_test(&cl, &env, &["tag", "set", "v1.0.0", "-r", "@"]);
+
+            let (found, _) = crate::discover::discover(&cfg).unwrap();
+            let probe = |name: &str| {
+                let d = found.iter().find(|d| d.name == name).unwrap();
+                crate::probe::probe_one(d, &cfg, None, crate::probe::Tier::Full, true)
+            };
+
+            let bm_st = probe("backmerge").await;
+            assert_eq!(bm_st.commits_since_tag(), 0);
+            assert_eq!(bm_st.release_state(), crate::model::ReleaseState::Released);
+            assert!(crate::report::detail(&bm_st, 1_000).contains("commit date"));
+
+            let mt_st = probe("mergetree").await;
+            assert!(mt_st.commits_since_tag() > 0);
+            assert_eq!(
+                mt_st.release_state(),
+                crate::model::ReleaseState::NeedsRelease
+            );
+
+            let ab_st = probe("afterbm").await;
+            assert_eq!(ab_st.commits_since_tag(), 1);
+            assert_eq!(
+                ab_st.refs.as_ref().unwrap().since_tag_subjects,
+                vec!["genuine fix after release".to_string()]
+            );
+
+            let multi_st = probe("multi").await;
+            let multi_refs = multi_st.refs.as_ref().unwrap();
+            assert_eq!(
+                multi_refs.described_tag.as_ref().map(|t| t.name.as_str()),
+                Some("v2.0.0")
+            );
+            assert_eq!(multi_refs.commits_since_tag, Some(0));
+
+            let off_st = probe("offbranch").await;
+            let off_refs = off_st.refs.as_ref().unwrap();
+            assert!(off_refs.described_tag.is_none());
+            assert!(!off_refs.tags_orphaned);
+            assert!(off_refs.tag_off_branch());
+            assert_eq!(off_st.tag_label(), "(v1.0.0)");
+            assert_eq!(
+                off_st.release_state(),
+                crate::model::ReleaseState::NeedsRelease
+            );
+
+            let orph_st = probe("orphaned").await;
+            let orph_refs = orph_st.refs.as_ref().unwrap();
+            assert!(orph_refs.described_tag.is_none());
+            assert!(orph_refs.tags_orphaned);
+            assert!(!orph_refs.tag_off_branch());
+            assert_eq!(orph_st.tag_label(), "-");
+            assert_eq!(
+                orph_st.release_state(),
+                crate::model::ReleaseState::Unreleased
+            );
+
+            let cl_st = probe("changelog").await;
+            let changelog = cl_st.refs.as_ref().unwrap().changelog.as_ref().unwrap();
+            assert_eq!(changelog.version, "2.0.0");
+            assert!(!changelog.tagged);
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn hold_pin_handles_root_merge_edits_new_and_rewritten_parent() {
+        let dir = tempfile::tempdir().unwrap();
+        let env = test_env(dir.path(), "");
+        with_test_env(&env, || async {
+            let repo = dir.path().join("g").join("hold");
+            std::fs::create_dir_all(&repo).unwrap();
+            run_jj_test(&repo, &env, &["git", "init", "--no-colocate"]);
+
+            let cfg = jj_cfg(dir.path(), JjSnapshotMode::Unrecorded);
+            let (found, _) = crate::discover::discover(&cfg).unwrap();
+            let d = &found[0];
+
+            // Root-only @ has no hold_pin.
+            let root_only =
+                crate::probe::probe_one(d, &cfg, None, crate::probe::Tier::Full, true).await;
+            assert_eq!(root_only.hold_pin_sha(), None);
+
+            // Single-parent @ pins to @-.
+            std::fs::write(repo.join("a.txt"), "1\n").unwrap();
+            run_jj_test(&repo, &env, &["describe", "-m", "parent"]);
+            run_jj_test(&repo, &env, &["new", "-m", "child"]);
+            let single =
+                crate::probe::probe_one(d, &cfg, None, crate::probe::Tier::Full, true).await;
+            let pin = single.hold_pin_sha().unwrap().to_string();
+            assert!(!pin.contains(','));
+
+            let hold = crate::hold::Hold {
+                sha: pin.clone(),
+                branch: None,
+                tag: None,
+                at: 1_000,
+                note: None,
+            };
+
+            // Editing @ keeps the hold active.
+            std::fs::write(repo.join("wc.txt"), "edit\n").unwrap();
+            let mut edited =
+                crate::probe::probe_one(d, &cfg, None, crate::probe::Tier::Full, true).await;
+            edited.hold = Some(hold.clone());
+            assert!(edited.hold_active());
+
+            // Rewriting @- lifts the hold automatically.
+            run_jj_test(&repo, &env, &["describe", "@-", "-m", "parent rewritten"]);
+            let mut rewritten =
+                crate::probe::probe_one(d, &cfg, None, crate::probe::Tier::Full, true).await;
+            rewritten.hold = Some(hold);
+            assert!(!rewritten.hold_active());
+
+            // Merge @ pins to sorted comma-joined parent commit ids.
+            run_jj_test(&repo, &env, &["new", "@-", "-m", "side"]);
+            std::fs::write(repo.join("s.txt"), "s\n").unwrap();
+            run_jj_test(
+                &repo,
+                &env,
+                &[
+                    "new",
+                    "description(substring:\"parent rewritten\")",
+                    "description(substring:\"side\")",
+                    "-m",
+                    "merge",
+                ],
+            );
+            let merge =
+                crate::probe::probe_one(d, &cfg, None, crate::probe::Tier::Full, true).await;
+            let merge_pin = merge.hold_pin_sha().unwrap();
+            let parts: Vec<&str> = merge_pin.split(',').collect();
+            assert_eq!(parts.len(), 2, "{merge_pin}");
+            assert!(parts[0] < parts[1], "{merge_pin}");
         })
         .await;
     }

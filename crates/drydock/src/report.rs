@@ -337,8 +337,13 @@ pub fn detail(repo: &RepoStatus, now: i64) -> String {
 
         match (&refs.described_tag, refs.commits_since_tag) {
             (Some(tag), Some(count)) => {
+                let date_note = if refs.jj.is_some() {
+                    ", commit date"
+                } else {
+                    ""
+                };
                 out.push_str(&format!(
-                    "  last tag     {} ({} ago), {count} commit{} since\n",
+                    "  last tag     {} ({} ago{date_note}), {count} commit{} since\n",
                     tag.name,
                     fmt::age(tag.at, now),
                     if count == 1 { "" } else { "s" }

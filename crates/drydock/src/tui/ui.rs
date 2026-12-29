@@ -1583,9 +1583,18 @@ fn render_detail(f: &mut Frame, app: &App, area: Rect) -> u16 {
 
         match (&refs.described_tag, refs.commits_since_tag) {
             (Some(tag), Some(count)) => {
+                let date_note = if refs.jj.is_some() {
+                    ", commit date"
+                } else {
+                    ""
+                };
                 lines.push(Line::from(vec![
                     label("last tag"),
-                    Span::raw(format!("{} ({} ago)", tag.name, fmt::age(tag.at, app.now))),
+                    Span::raw(format!(
+                        "{} ({} ago{date_note})",
+                        tag.name,
+                        fmt::age(tag.at, app.now)
+                    )),
                 ]));
                 lines.push(Line::from(vec![
                     label("since tag"),
