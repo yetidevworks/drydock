@@ -63,7 +63,7 @@ jobs:
           esac
           URL="https://github.com/jj-vcs/jj/releases/download/${JJ_VERSION}/jj-${JJ_VERSION}-${TARGET}.tar.gz"
           mkdir -p "$HOME/.local/bin"
-          curl -fsSL "$URL" | tar -xz -C "$HOME/.local/bin" jj
+          curl -fsSL "$URL" | tar -xz -C "$HOME/.local/bin" ./jj
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           "$HOME/.local/bin/jj" --version
 
