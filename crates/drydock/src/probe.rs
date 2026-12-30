@@ -428,20 +428,15 @@ pub async fn fetch_all(cfg: Arc<Config>, roots: Vec<PathBuf>) -> FetchReport {
     let limit = Arc::new(Semaphore::new(cfg.remote.concurrency.max(1)));
     let mut set = JoinSet::new();
 
-    for (origin, members) in groups {
-        let fetch_root = members
-            .iter()
-            .find(|r| *r == &origin)
-            .cloned()
-            .unwrap_or_else(|| members[0].clone());
+    for (origin, _) in groups {
         let limit = limit.clone();
         set.spawn(async move {
             let _permit = limit.acquire().await;
-            match git::fetch(&fetch_root, timeout).await {
+            match git::fetch(&origin, timeout).await {
                 Ok(()) => false,
                 Err(err) => {
                     tracing::debug!(
-                        repo = %fetch_root.display(),
+                        repo = %origin.display(),
                         error = %format!("{err:#}"),
                         "fetch failed"
                     );
@@ -487,15 +482,30 @@ pub async fn probe_one(
     tier: Tier,
     force: bool,
 ) -> RepoStatus {
-    let mut status = RepoStatus::new(d.root.clone(), d.group.clone(), d.name.clone());
     let unlimited = Semaphore::new(1);
+    probe_one_with_visibility_limit(d, cfg, cached, tier, force, &unlimited).await
+}
+
+/// Like [`probe_one`], sharing a caller-supplied semaphore for visibility
+/// checks so concurrent post-fetch re-probes still honour
+/// `visibility.concurrency`.
+pub async fn probe_one_with_visibility_limit(
+    d: &Discovered,
+    cfg: &Config,
+    cached: Option<&RepoStatus>,
+    tier: Tier,
+    force: bool,
+    visibility_permit: &Semaphore,
+) -> RepoStatus {
+    let mut status = RepoStatus::new(d.root.clone(), d.group.clone(), d.name.clone());
+    let work_permit = Semaphore::new(1);
     if fill_refs(&mut status, cfg, cached).await {
-        fill_work(&mut status, cfg, cached, tier, force, &unlimited).await;
+        fill_work(&mut status, cfg, cached, tier, force, &work_permit).await;
     }
     // Runs even when the refs probe failed, so the column reports `unknown`
     // rather than staying unset and rendering as a bare `-`. Carrying a
     // cached value forward is [`fill_visibility`]'s own business.
-    fill_visibility(&mut status, cfg, cached, &unlimited).await;
+    fill_visibility(&mut status, cfg, cached, visibility_permit).await;
     status
 }
 
@@ -1051,14 +1061,82 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn group_by_origin_and_fetch_all_deduplicate_worktrees() {
-        let grouped = group_by_origin(vec![("a", 1), ("b", 2), ("a", 3)], |x| x.0);
+    #[test]
+    fn group_by_origin_preserves_order_and_matches_canonical_origins() {
+        let grouped = group_by_origin(
+            vec![("a", 1), ("b", 2), ("a", 3), ("c", 4), ("b", 5)],
+            |x| x.0,
+        );
         assert_eq!(
             grouped,
-            vec![("a", vec![("a", 1), ("a", 3)]), ("b", vec![("b", 2)])]
+            vec![
+                ("a", vec![("a", 1), ("a", 3)]),
+                ("b", vec![("b", 2), ("b", 5)]),
+                ("c", vec![("c", 4)]),
+            ]
         );
 
+        // Non-canonical (explicit symlink) main checkout path must group with
+        // its linked worktree under the same canonical origin on every OS.
+        let dir = tempfile::tempdir().unwrap();
+        let main_wt = dir.path().join("main");
+        let linked_wt = dir.path().join("linked");
+        std::fs::create_dir_all(&main_wt).unwrap();
+        run_git(&main_wt, &["init", "-q", "-b", "main", "."]);
+        run_git(&main_wt, &["commit", "-qm", "init", "--allow-empty"]);
+        run_git(
+            &main_wt,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat",
+                linked_wt.to_str().unwrap(),
+            ],
+        );
+
+        let canonical_main = main_wt.canonicalize().unwrap();
+        #[cfg(unix)]
+        let main_alias = {
+            let link = dir.path().join("main-link");
+            std::os::unix::fs::symlink(&main_wt, &link).unwrap();
+            link
+        };
+        #[cfg(not(unix))]
+        let main_alias = main_wt.clone();
+
+        let groups = group_by_origin(vec![main_alias.clone(), linked_wt.clone()], |r| {
+            git::fetch_origin(r)
+        });
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].0, canonical_main);
+        assert_eq!(groups[0].1, vec![main_alias, linked_wt]);
+
+        // `.bare` layout (`gitdir: ./.bare`) must also give the container and
+        // its linked worktree the exact same canonical origin key.
+        let bare_proj = dir.path().join("bare-proj");
+        std::fs::create_dir_all(&bare_proj).unwrap();
+        run_git(
+            &bare_proj,
+            &["clone", "-q", "--bare", main_wt.to_str().unwrap(), ".bare"],
+        );
+        std::fs::write(bare_proj.join(".git"), "gitdir: ./.bare\n").unwrap();
+        run_git(&bare_proj, &["worktree", "add", "-q", "trunk", "main"]);
+        let bare_wt = bare_proj.join("trunk");
+        let bare_groups = group_by_origin(vec![bare_proj.clone(), bare_wt.clone()], |r| {
+            git::fetch_origin(r)
+        });
+        assert_eq!(bare_groups.len(), 1);
+        assert_eq!(
+            bare_groups[0].0,
+            bare_proj.join(".bare").canonicalize().unwrap()
+        );
+        assert_eq!(bare_groups[0].1, vec![bare_proj, bare_wt]);
+    }
+
+    #[tokio::test]
+    async fn fetch_all_groups_worktrees_updates_refs_and_counts_origins() {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let remote = base.join("remote.git");
@@ -1111,25 +1189,42 @@ mod tests {
             ],
         );
 
+        // Push a new upstream commit from the second clone so fetching actually
+        // updates remote-tracking refs.
         std::fs::write(pusher.join("f.txt"), "v2\n").unwrap();
         run_git(&pusher, &["add", "."]);
-        run_git(&pusher, &["commit", "-qm", "upstream"]);
+        run_git(&pusher, &["commit", "-qm", "upstream 1"]);
         run_git(&pusher, &["push", "-q"]);
 
         let cfg = Arc::new(Config::default());
         let report = fetch_all(cfg.clone(), vec![main_wt.clone(), linked_wt.clone()]).await;
         assert_eq!(report.attempted, 1);
         assert_eq!(report.failed, 0);
-        assert_eq!(
-            git::probe_refs(&main_wt, &cfg)
-                .await
-                .unwrap()
-                .current_branch()
-                .unwrap()
-                .behind,
-            1
-        );
 
+        let refs = git::probe_refs(&main_wt, &cfg).await.unwrap();
+        assert_eq!(refs.current_branch().unwrap().behind, 1);
+        assert!(refs.fetched_at.is_some());
+
+        // Linked-only fetch must still run from `origin` so shared `FETCH_HEAD`
+        // updates even when no main checkout was requested.
+        let _ = std::fs::remove_file(main_wt.join(".git/FETCH_HEAD"));
+        std::fs::write(pusher.join("f.txt"), "v3\n").unwrap();
+        run_git(&pusher, &["add", "."]);
+        run_git(&pusher, &["commit", "-qm", "upstream 2"]);
+        run_git(&pusher, &["push", "-q"]);
+
+        let report = fetch_all(cfg.clone(), vec![linked_wt.clone()]).await;
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.failed, 0);
+        let linked_refs = git::probe_refs(&linked_wt, &cfg).await.unwrap();
+        assert!(
+            linked_refs.fetched_at.is_some(),
+            "linked-only fetch must update shared FETCH_HEAD"
+        );
+        let main_refs = git::probe_refs(&main_wt, &cfg).await.unwrap();
+        assert_eq!(main_refs.current_branch().unwrap().behind, 2);
+
+        // Failing remote counts one failed fetch for the shared origin.
         run_git(
             &main_wt,
             &[
@@ -1139,8 +1234,31 @@ mod tests {
                 base.join("missing.git").to_str().unwrap(),
             ],
         );
-        let report = fetch_all(cfg, vec![main_wt, linked_wt]).await;
+        let report = fetch_all(cfg.clone(), vec![main_wt, linked_wt]).await;
         assert_eq!(report.attempted, 1);
         assert_eq!(report.failed, 1);
+
+        // Bare repo + linked worktree fetches via `--git-dir` (updating shared
+        // `FETCH_HEAD` cleanly even under `safe.bareRepository=explicit`).
+        let bare_container = base.join("bare-app");
+        std::fs::create_dir_all(&bare_container).unwrap();
+        run_git(
+            &bare_container,
+            &["clone", "-q", "--bare", remote.to_str().unwrap(), ".git"],
+        );
+        run_git(
+            &bare_container,
+            &["--git-dir=.git", "worktree", "add", "-q", "trunk", "main"],
+        );
+        let bare_wt = bare_container.join("trunk");
+        let _ = std::fs::remove_file(bare_container.join(".git/FETCH_HEAD"));
+        let report = fetch_all(cfg.clone(), vec![bare_wt.clone()]).await;
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.failed, 0);
+        let bare_refs = git::probe_refs(&bare_wt, &cfg).await.unwrap();
+        assert!(
+            bare_refs.fetched_at.is_some(),
+            "bare-repo linked worktree fetch must update shared FETCH_HEAD"
+        );
     }
 }

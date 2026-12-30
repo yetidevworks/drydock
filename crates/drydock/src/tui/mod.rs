@@ -151,6 +151,9 @@ pub struct App {
     /// Shared across all fetch triggers so `remote.concurrency` caps parallel
     /// `git fetch` processes.
     fetch_limit: Arc<tokio::sync::Semaphore>,
+    /// Shared across post-fetch re-probes so `visibility.concurrency` still
+    /// caps parallel provider checks once the fetch permit is released.
+    visibility_limit: Arc<tokio::sync::Semaphore>,
     pub timings: Timings,
     /// When the last sweep finished, as unix seconds. Wall clock rather than
     /// an `Instant`, because `Instant` stops while the machine is asleep and
@@ -226,6 +229,9 @@ impl App {
         let columns = cfg.columns();
         let column_widths = cfg.ui.column_widths.clone();
         let fetch_limit = Arc::new(tokio::sync::Semaphore::new(cfg.remote.concurrency.max(1)));
+        let visibility_limit = Arc::new(tokio::sync::Semaphore::new(
+            cfg.visibility.concurrency.max(1),
+        ));
         let (keys, keys_problem) = match Keys::resolve(&cfg.keys) {
             Ok(keys) => (keys, None),
             Err(problem) => (Keys::default(), Some(problem)),
@@ -260,6 +266,7 @@ impl App {
             sweeping: false,
             fetch: FetchProgress::default(),
             fetch_limit,
+            visibility_limit,
             timings: Timings::default(),
             last_sweep_at: None,
             sweep_started: None,
@@ -1565,16 +1572,18 @@ fn fleet_roots(app: &App) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Origin key for a TUI row: `worktree_of` for a linked worktree, or `root`.
+/// Canonical origin for a TUI row: `worktree_of` (already canonical) for a
+/// linked worktree, and [`git::fetch_origin`] otherwise.
 fn fetch_origin_for(status: &RepoStatus) -> PathBuf {
     status
         .worktree_of()
         .map(PathBuf::from)
-        .unwrap_or_else(|| status.root.clone())
+        .unwrap_or_else(|| git::fetch_origin(&status.root))
 }
 
 /// Record any of `roots` whose git origin is not already in flight into
-/// `app.fetch` and return the grouped `(origin, members)` pairs to fetch.
+/// `app.fetch`, expanding each accepted origin to all known rows sharing that
+/// origin so sibling worktrees are re-probed too. Does not spawn tasks.
 fn enqueue_fetch(app: &mut App, roots: Vec<PathBuf>) -> Vec<(PathBuf, Vec<RepoStatus>)> {
     let single_request = roots.len() == 1;
     let candidates: Vec<(PathBuf, usize)> = roots
@@ -1589,6 +1598,25 @@ fn enqueue_fetch(app: &mut App, roots: Vec<PathBuf>) -> Vec<(PathBuf, Vec<RepoSt
         return Vec::new();
     }
 
+    // Every worktree family with siblings contains at least one linked worktree
+    // (`worktree_of().is_some()`). Indexing those in memory costs zero syscalls
+    // and avoids touching the filesystem for unrelated repos on single-repo `f`.
+    let mut linked_by_origin: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+    for (idx, repo) in app.repos.iter().enumerate() {
+        if let Some(origin) = repo.worktree_of() {
+            linked_by_origin
+                .entry(origin.to_path_buf())
+                .or_default()
+                .push(idx);
+        }
+    }
+    // Lazy fallback only when a linked worktree's main checkout isn't keyed
+    // directly under `origin` (e.g. a symlinked root, `.bare`, or
+    // `--separate-git-dir` layout).
+    let mut main_by_origin: Option<HashMap<PathBuf, Vec<usize>>> = None;
+
+    // The current rows come along as the cache, so re-probing after a fetch
+    // updates the tracking counts without discarding working-tree numbers.
     let grouped = probe::group_by_origin(candidates, |(origin, _)| origin.clone());
     let mut to_fetch = Vec::with_capacity(grouped.len());
     for (origin, requested) in grouped {
@@ -1598,6 +1626,45 @@ fn enqueue_fetch(app: &mut App, roots: Vec<PathBuf>) -> Vec<(PathBuf, Vec<RepoSt
                 indices.push(idx);
             }
         }
+        if let Some(linked_indices) = linked_by_origin.get(&origin) {
+            for &sibling_idx in linked_indices {
+                if !indices.contains(&sibling_idx) {
+                    indices.push(sibling_idx);
+                }
+            }
+            if indices
+                .iter()
+                .all(|&idx| app.repos[idx].worktree_of().is_some())
+            {
+                if let Some(&main_idx) = app.by_root.get(&origin) {
+                    if !indices.contains(&main_idx) {
+                        indices.push(main_idx);
+                    }
+                } else {
+                    let mains = main_by_origin.get_or_insert_with(|| {
+                        let mut map: HashMap<PathBuf, Vec<usize>> = HashMap::new();
+                        for (idx, repo) in app.repos.iter().enumerate() {
+                            if repo.worktree_of().is_none() {
+                                map.entry(git::fetch_origin(&repo.root))
+                                    .or_default()
+                                    .push(idx);
+                            }
+                        }
+                        map
+                    });
+                    if let Some(main_indices) = mains.get(&origin) {
+                        for &main_idx in main_indices {
+                            if !indices.contains(&main_idx) {
+                                indices.push(main_idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Single-row `f` names the row under the cursor; batch triggers prefer
+        // the main checkout's slug when present so failure toasts name the repo.
         let slug_idx = if single_request {
             indices[0]
         } else {
@@ -1663,6 +1730,7 @@ fn spawn_fetch(app: &mut App, tx: &mpsc::UnboundedSender<Input>, roots: Vec<Path
     let cfg = app.cfg.clone();
     let tx = tx.clone();
     let limit = app.fetch_limit.clone();
+    let visibility_limit = app.visibility_limit.clone();
 
     tokio::spawn(async move {
         let timeout = cfg.remote_timeout();
@@ -1672,22 +1740,21 @@ fn spawn_fetch(app: &mut App, tx: &mpsc::UnboundedSender<Input>, roots: Vec<Path
             let cfg = cfg.clone();
             let tx = tx.clone();
             let limit = limit.clone();
+            let visibility_limit = visibility_limit.clone();
             let mut guard = FetchGuard::new(origin.clone(), tx.clone());
             set.spawn(async move {
-                let fetch_root = members
-                    .iter()
-                    .find(|m| m.root == origin)
-                    .map(|m| m.root.clone())
-                    .unwrap_or_else(|| members[0].root.clone());
-
-                // Scope the concurrency permit to `git::fetch` only.
+                // Scope the concurrency permit to `git::fetch` only, so local
+                // re-probing and optional `gh` visibility checks don't occupy
+                // a `remote.concurrency` slot. Always fetch from `origin` so
+                // shared `FETCH_HEAD` updates even when only a linked worktree
+                // was requested.
                 let fetch_error = {
                     let _permit = limit.acquire().await;
-                    match git::fetch(&fetch_root, timeout).await {
+                    match git::fetch(&origin, timeout).await {
                         Ok(()) => None,
                         Err(err) => {
                             tracing::debug!(
-                                repo = %fetch_root.display(),
+                                repo = %origin.display(),
                                 error = %format!("{err:#}"),
                                 "fetch failed"
                             );
@@ -1704,8 +1771,15 @@ fn spawn_fetch(app: &mut App, tx: &mpsc::UnboundedSender<Input>, roots: Vec<Path
                         group: previous.group.clone(),
                         name: previous.name.clone(),
                     };
-                    let status =
-                        probe::probe_one(&d, &cfg, Some(&previous), Tier::Refs, false).await;
+                    let status = probe::probe_one_with_visibility_limit(
+                        &d,
+                        &cfg,
+                        Some(&previous),
+                        Tier::Refs,
+                        false,
+                        &visibility_limit,
+                    )
+                    .await;
                     if error.is_none() {
                         error = status.error.clone();
                     }
@@ -1729,13 +1803,41 @@ fn spawn_fetch(app: &mut App, tx: &mpsc::UnboundedSender<Input>, roots: Vec<Path
     added
 }
 
-/// Take refs from the post-fetch `Tier::Refs` probe while keeping everything
-/// else (working tree, holds, visibility) from the current row.
+/// Merge a post-fetch `Tier::Refs` probe onto the row currently in `app.repos`
+/// so a delayed fetch never clobbers working-tree data, rolls back newer refs,
+/// or downgrades a known visibility to a non-factual placeholder.
 fn merge_fetched_status(current: &RepoStatus, incoming: RepoStatus) -> RepoStatus {
+    use crate::model::VisibilityStatus;
+
     let mut merged = current.clone();
-    merged.refs = incoming.refs;
-    merged.refs_probed_at = incoming.refs_probed_at;
-    merged.error = incoming.error;
+    let refs_fresh = incoming.refs_probed_at >= merged.refs_probed_at;
+    if incoming.error.is_none() && refs_fresh {
+        merged.refs = incoming.refs;
+        merged.refs_probed_at = incoming.refs_probed_at;
+    }
+    if incoming.visibility.as_ref().is_some_and(|inc| {
+        merged.visibility.as_ref().map_or(true, |cur| {
+            if inc.checked_at <= cur.checked_at {
+                return false;
+            }
+            // Preserve probe.rs's invariant: placeholders never erase a Known
+            // visibility, and factual remote changes only apply when refs read.
+            let cur_known = matches!(cur.status, VisibilityStatus::Known(_));
+            !cur_known
+                || matches!(inc.status, VisibilityStatus::Known(_))
+                || (incoming.error.is_none()
+                    && matches!(
+                        inc.status,
+                        VisibilityStatus::NoRemote | VisibilityStatus::Unsupported
+                    ))
+        })
+    }) {
+        merged.visibility = incoming.visibility;
+    }
+    if refs_fresh {
+        // Single error field can't distinguish refs vs work-tree errors; preserve existing behaviour.
+        merged.error = incoming.error;
+    }
     merged
 }
 
@@ -2936,7 +3038,7 @@ mod tests {
     }
 
     #[test]
-    fn fetch_deduplicates_by_origin() {
+    fn fetch_deduplicates_and_expands_worktree_siblings() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut app = app_with(3);
         let main_root = app.repos[0].root.clone();
@@ -2948,19 +3050,23 @@ mod tests {
         app.repos[1].refs = Some(dummy_refs(None, Some(main_root.clone())));
         app.repos[2].refs = Some(dummy_refs(None, None));
 
-        // Requesting both worktrees collapses them to 1 origin fetch.
-        let queued = enqueue_fetch(&mut app, vec![linked_root.clone(), main_root.clone()]);
+        // Single-row `f` on linked worktree counts as 1 origin fetch, names
+        // the requested worktree, and still expands to re-probe its main sibling.
+        let queued = enqueue_fetch(&mut app, vec![linked_root.clone()]);
         assert_eq!(queued.len(), 1);
         assert_eq!(queued[0].0, main_root);
+        let member_roots: Vec<PathBuf> = queued[0].1.iter().map(|r| r.root.clone()).collect();
+        assert_eq!(member_roots, vec![linked_root.clone(), main_root.clone()]);
         assert_eq!(app.fetch.total, 1);
+        assert_eq!(app.activity_note().as_deref(), Some("fetching g/r1"));
 
-        // Overlapping requests for either member skip the busy origin while
-        // admitting unrelated repos.
+        // Duplicate requests for r0, r1, or the whole fleet skip the busy origin
+        // while admitting unrelated repos.
         assert_eq!(enqueue_fetch(&mut app, vec![main_root.clone()]).len(), 0);
         assert_eq!(enqueue_fetch(&mut app, vec![linked_root.clone()]).len(), 0);
         let extra = enqueue_fetch(
             &mut app,
-            vec![main_root.clone(), linked_root, other_root.clone()],
+            vec![main_root.clone(), linked_root.clone(), other_root.clone()],
         );
         assert_eq!(extra.len(), 1);
         assert_eq!(extra[0].0, other_root);
@@ -2971,24 +3077,52 @@ mod tests {
         let s2 = app.repos[2].clone();
         assert!(!handle_fetched(
             &mut app,
-            main_root,
+            main_root.clone(),
             vec![s1, s0],
             None,
             &tx
         ));
-        assert!(handle_fetched(&mut app, other_root, vec![s2], None, &tx));
+        assert!(handle_fetched(
+            &mut app,
+            other_root.clone(),
+            vec![s2],
+            None,
+            &tx
+        ));
         assert!(!app.fetching());
         assert_eq!(app.active_message(), Some("Fetched 2 repos"));
+
+        // Batch trigger containing a linked worktree before its main checkout
+        // prefers the main checkout's slug for failure reporting.
+        let batch = enqueue_fetch(
+            &mut app,
+            vec![linked_root, main_root.clone(), other_root.clone()],
+        );
+        assert_eq!(batch.len(), 2);
+        assert!(!handle_fetched(
+            &mut app,
+            main_root,
+            Vec::new(),
+            Some("unreachable".into()),
+            &tx,
+        ));
+        let s2 = app.repos[2].clone();
+        assert!(handle_fetched(&mut app, other_root, vec![s2], None, &tx));
+        assert_eq!(
+            app.active_message(),
+            Some("Fetched 1 of 2 repos (g/r0: unreachable)")
+        );
     }
 
     #[test]
-    fn fetch_merge_keeps_current_work_and_skips_removed_repos() {
+    fn fetch_merge_preserves_fresher_data_and_does_not_resurrect_removed_repos() {
         let (tx, _rx) = mpsc::unbounded_channel();
         let mut app = app_with(2);
         let r0 = app.repos[0].root.clone();
         let r1 = app.repos[1].root.clone();
 
         app.repos[0].refs = Some(dummy_refs(Some(150), None));
+        app.repos[0].refs_probed_at = 150;
         app.repos[0].work = Some(crate::model::WorkInfo {
             staged: 0,
             unstaged: 2,
@@ -2999,16 +3133,66 @@ mod tests {
             truncated: false,
         });
         app.repos[0].work_probed_at = 150;
+        app.repos[0].visibility = Some(crate::model::VisibilityInfo {
+            status: crate::model::VisibilityStatus::Known(crate::model::Visibility::Private),
+            checked_at: 150,
+        });
 
-        let mut incoming = app.repos[0].clone();
-        incoming.refs = Some(dummy_refs(Some(250), None));
-        incoming.refs_probed_at = 250;
-        incoming.work = None;
-        let merged = merge_fetched_status(&app.repos[0], incoming);
+        // Failed `fill_refs` carrying stale snapshot refs must not roll back
+        // newer `current.refs`, nor clobber `work` or downgrade Known visibility
+        // to a placeholder even with a newer `checked_at`.
+        let mut failed_incoming = app.repos[0].clone();
+        failed_incoming.refs = Some(dummy_refs(Some(100), None));
+        failed_incoming.refs_probed_at = 200;
+        failed_incoming.work = None;
+        failed_incoming.visibility = Some(crate::model::VisibilityInfo {
+            status: crate::model::VisibilityStatus::CheckingDisabled,
+            checked_at: 200,
+        });
+        failed_incoming.error = Some("for-each-ref failed".into());
+
+        let merged = merge_fetched_status(&app.repos[0], failed_incoming);
+        assert_eq!(merged.refs.as_ref().unwrap().fetched_at, Some(150));
+        assert_eq!(merged.refs_probed_at, 150);
+        assert_eq!(merged.work.as_ref().unwrap().unstaged, 2);
+        assert_eq!(
+            merged.visibility.as_ref().unwrap().status,
+            crate::model::VisibilityStatus::Known(crate::model::Visibility::Private)
+        );
+        assert_eq!(merged.error.as_deref(), Some("for-each-ref failed"));
+
+        // Older successful probe (e.g. delayed by `gh`) must not roll back
+        // strictly newer `refs`.
+        let mut stale_ok = app.repos[0].clone();
+        stale_ok.refs = Some(dummy_refs(Some(100), None));
+        stale_ok.refs_probed_at = 140;
+        stale_ok.error = None;
+        let merged = merge_fetched_status(&app.repos[0], stale_ok);
+        assert_eq!(merged.refs.as_ref().unwrap().fetched_at, Some(150));
+        assert_eq!(merged.refs_probed_at, 150);
+
+        // Successful `fill_refs` updates `refs` and accepts strictly newer
+        // `visibility`, while still keeping `current.work`.
+        let mut ok_incoming = app.repos[0].clone();
+        ok_incoming.refs = Some(dummy_refs(Some(250), None));
+        ok_incoming.refs_probed_at = 250;
+        ok_incoming.work = None;
+        ok_incoming.visibility = Some(crate::model::VisibilityInfo {
+            status: crate::model::VisibilityStatus::Known(crate::model::Visibility::Public),
+            checked_at: 250,
+        });
+        ok_incoming.error = None;
+
+        let merged = merge_fetched_status(&app.repos[0], ok_incoming);
         assert_eq!(merged.refs.as_ref().unwrap().fetched_at, Some(250));
         assert_eq!(merged.work.as_ref().unwrap().unstaged, 2);
+        assert_eq!(
+            merged.visibility.as_ref().unwrap().status,
+            crate::model::VisibilityStatus::Known(crate::model::Visibility::Public)
+        );
 
-        // Removed mid-fetch repo is not resurrected, and stray events are ignored.
+        // Removed mid-fetch repo is not resurrected, and stray events for
+        // origins not in flight are ignored.
         enqueue_fetch(&mut app, vec![r0.clone()]);
         let s1 = app.repos[1].clone();
         assert!(!handle_fetched(&mut app, r1.clone(), vec![s1], None, &tx));
@@ -3024,12 +3208,26 @@ mod tests {
     #[tokio::test]
     async fn panicked_fetch_worker_drains_origin_in_flight() {
         let (tx, mut rx) = mpsc::unbounded_channel();
-        let mut app = app_with(1);
-        let root = app.repos[0].root.clone();
+        let mut app = app_with(2);
+        let main_root = app.repos[0].root.clone();
+        let linked_root = app.repos[1].root.clone();
+        app.repos[0].refs = Some(dummy_refs(None, None));
+        app.repos[1].refs = Some(dummy_refs(None, Some(main_root.clone())));
 
-        assert_eq!(enqueue_fetch(&mut app, vec![root.clone()]).len(), 1);
+        let queued = enqueue_fetch(&mut app, vec![main_root.clone()]);
+        assert_eq!(queued.len(), 1);
+        assert_eq!(queued[0].0, main_root);
+        assert_eq!(
+            queued[0]
+                .1
+                .iter()
+                .map(|r| r.root.clone())
+                .collect::<Vec<_>>(),
+            vec![main_root.clone(), linked_root]
+        );
+
         let guard_tx = tx.clone();
-        let guard_origin = root.clone();
+        let guard_origin = main_root.clone();
         let handle = tokio::spawn(async move {
             let _guard = FetchGuard::new(guard_origin, guard_tx);
             panic!("simulated worker crash");
@@ -3042,7 +3240,7 @@ mod tests {
                 statuses,
                 error,
             } => {
-                assert_eq!(origin, root);
+                assert_eq!(origin, main_root);
                 assert!(statuses.is_empty());
                 assert!(error.is_some());
                 assert!(handle_fetched(&mut app, origin, statuses, error, &tx));
