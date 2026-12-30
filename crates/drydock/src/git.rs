@@ -38,8 +38,9 @@ const GIT_TIMEOUT: Duration = Duration::from_secs(30);
 /// picked, so the newest few hundred is plenty.
 const TAG_LIMIT: usize = 400;
 
-/// How many changed files to run through their clean filters per repo. Each can
-/// cost a process, and a repo with more than this has real work in it anyway.
+/// How many modified files with a clean filter to check per repo. Each check can
+/// cost a filter process on every rescan, so past this the repo is left as git
+/// reports it.
 const FILTER_CHECK_LIMIT: usize = 20;
 
 /// A `git` command against a repo with the safety rails applied, ready to run.
@@ -1154,12 +1155,13 @@ async fn unchanged_after_filter<'a>(root: &Path, raw: &'a str) -> HashSet<&'a st
 /// Whether a `check-attr` line, `<path>: filter: <value>`, names a filter that
 /// could make a changed file come out the same.
 ///
-/// Not Git LFS: it stores a copy of whatever it cleans, so hashing a file
-/// through it would write to the repo. It's also lossless, so a file of a
-/// different size really has changed.
+/// Not Git LFS or git-annex: they store a copy of whatever they clean, so
+/// hashing a file through them would write to the repo. They're also lossless,
+/// so a file of a different size really has changed. Matched by the driver
+/// names `git lfs track` and `git annex init` write.
 fn has_lossy_filter(attr: &str) -> bool {
     let value = attr.rsplit(": ").next().unwrap_or("");
-    !matches!(value, "unspecified" | "unset" | "set" | "lfs")
+    !matches!(value, "unspecified" | "unset" | "set" | "lfs" | "annex")
 }
 
 /// Feed the files' paths to a git command that answers with one line each.
@@ -1414,6 +1416,7 @@ mod tests {
         assert!(has_lossy_filter("a.ipynb: filter: nbstripout"));
         assert!(has_lossy_filter("x: filter: lfs: filter: strip"));
         assert!(!has_lossy_filter("a.bin: filter: lfs"));
+        assert!(!has_lossy_filter("a.iso: filter: annex"));
         assert!(!has_lossy_filter("a.md: filter: unspecified"));
         assert!(!has_lossy_filter(
             "a: filter: strip.md: filter: unspecified"

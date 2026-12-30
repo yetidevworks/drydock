@@ -1,3 +1,10 @@
+# 1.4.4
+
+## 12/30/2026
+
+1. [](#bugfix)
+    * **A file whose clean filter strips everything that changed no longer counts as dirty** ([#21](https://github.com/yetidevworks/drydock/pull/21)). Git calls a filtered file modified whenever its size changes, without running the filter, so a notebook cleaned by nbstripout or a settings file an app keeps rewriting kept its repo dirty with nothing to commit, and rescanning didn't help. drydock now runs those files through their filter and drops the ones that come out the same as the index, so the counts match `git diff`. Git LFS and git-annex files, and repos with more than 20 modified filtered files, are left as `git status` reports them. Thanks to @broeneatsdinner for the fix.
+
 # 1.4.3
 
 ## 12/17/2026
