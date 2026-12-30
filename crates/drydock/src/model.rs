@@ -12,6 +12,25 @@ use std::path::PathBuf;
 
 use crate::hold::Hold;
 
+/// Which VCS backend owns a repository.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum VcsKind {
+    #[default]
+    Git,
+    Jj,
+}
+
+impl VcsKind {
+    pub fn is_git(&self) -> bool {
+        matches!(self, VcsKind::Git)
+    }
+
+    pub fn is_jj(&self) -> bool {
+        matches!(self, VcsKind::Jj)
+    }
+}
+
 /// Where HEAD is pointing.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub enum Head {
@@ -21,6 +40,11 @@ pub enum Head {
     Detached { sha: String },
     /// A fresh repo with no commits yet.
     Unborn,
+    /// A Jujutsu working-copy commit, identified by change id and nearby bookmarks.
+    Jj {
+        change_id: String,
+        bookmarks: Vec<String>,
+    },
 }
 
 impl Head {
@@ -29,6 +53,16 @@ impl Head {
             Head::Branch(b) => b.clone(),
             Head::Detached { sha } => format!("@{sha}"),
             Head::Unborn => "(unborn)".into(),
+            Head::Jj {
+                change_id,
+                bookmarks,
+            } => {
+                if bookmarks.is_empty() {
+                    change_id.clone()
+                } else {
+                    format!("{change_id} ({})", bookmarks.join(", "))
+                }
+            }
         }
     }
 
@@ -107,6 +141,39 @@ pub struct ChangelogInfo {
     pub unreleased_blocks: u32,
 }
 
+/// jj-specific attention signals kept separate from working-copy file counts.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JjAttention {
+    pub conflicted_commits: u32,
+    pub divergent_changes: u32,
+    pub conflicted_bookmarks: u32,
+    pub stale_working_copy: bool,
+}
+
+impl JjAttention {
+    pub fn has_conflicts(&self) -> bool {
+        self.conflicted_commits > 0 || self.conflicted_bookmarks > 0
+    }
+
+    pub fn has_any(&self) -> bool {
+        self.has_conflicts() || self.divergent_changes > 0 || self.stale_working_copy
+    }
+}
+
+/// jj-specific tier-1 metadata stored alongside [`RefsInfo`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JjInfo {
+    /// `@-` commit id, or sorted comma-joined parent commit ids for a merge `@`.
+    pub hold_pin: Option<String>,
+    pub unpushed: u32,
+    /// `None` when `behind_revset` cannot be evaluated or resolves only to `root()`, rendering `?`.
+    pub behind: Option<u32>,
+    pub attention: JjAttention,
+    pub is_colocated: bool,
+    /// Canonical `.jj/repo` directory path.
+    pub repo_id: PathBuf,
+}
+
 /// Tier 1: everything derivable from `.git` without touching the working tree.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RefsInfo {
@@ -147,17 +214,26 @@ pub struct RefsInfo {
     /// existed, which simply read as not-a-worktree until the next probe.
     #[serde(default)]
     pub worktree_of: Option<PathBuf>,
+    /// jj-specific metadata. Absent for git repos so their cache and JSON stay unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jj: Option<JjInfo>,
 }
 
 impl RefsInfo {
     /// Total commits sitting on local branches that their upstreams don't have.
     pub fn unpushed(&self) -> u32 {
+        if let Some(jj) = &self.jj {
+            return jj.unpushed;
+        }
         self.branches.iter().map(|b| b.ahead).sum()
     }
 
     /// Total commits upstreams have that we don't. Only as fresh as the last
     /// fetch.
     pub fn unpulled(&self) -> u32 {
+        if let Some(jj) = &self.jj {
+            return jj.behind.unwrap_or(0);
+        }
         self.branches.iter().map(|b| b.behind).sum()
     }
 
@@ -181,11 +257,18 @@ impl RefsInfo {
     }
 
     pub fn newest_commit_at(&self) -> i64 {
-        self.branches
+        let branch_max = self
+            .branches
             .iter()
             .map(|b| b.committed_at)
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        if self.jj.is_some() {
+            let head_at = self.last_commit.as_ref().map(|c| c.at).unwrap_or(0);
+            branch_max.max(head_at)
+        } else {
+            branch_max
+        }
     }
 }
 
@@ -231,6 +314,29 @@ impl WorkInfo {
     }
 }
 
+/// jj-specific cache validity fingerprint for tier 2.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct JjWorkKey {
+    #[serde(default)]
+    pub snapshot_mode: crate::config::JjSnapshotMode,
+    pub op_heads: Vec<String>,
+    pub checkout_mtime: Option<i64>,
+    pub checkout_size: Option<u64>,
+    pub tree_state_mtime: Option<i64>,
+    pub tree_state_size: Option<u64>,
+    pub git_head_mtime: Option<i64>,
+    #[serde(default)]
+    pub git_head_size: Option<u64>,
+    pub git_index_mtime: Option<i64>,
+    pub git_index_size: Option<u64>,
+    #[serde(default)]
+    pub git_packed_refs_mtime: Option<i64>,
+    #[serde(default)]
+    pub git_packed_refs_size: Option<u64>,
+    #[serde(default)]
+    pub git_refs_mtime: Option<i64>,
+}
+
 /// Cache validity key for tier 2. If HEAD, the index and the ignore rules
 /// outside the working tree are unchanged, a cached working-tree result is
 /// still good.
@@ -245,6 +351,9 @@ pub struct WorkKey {
     pub info_exclude_mtime: Option<i64>,
     #[serde(default)]
     pub global_excludes_mtime: Option<i64>,
+    /// jj-specific cache fingerprint. Absent for git repos.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jj: Option<JjWorkKey>,
 }
 
 /// Why a repo's activity timestamp is what it is, so the age column can always
@@ -312,6 +421,10 @@ pub struct Flags {
     pub dirty: bool,
     pub unpushed: bool,
     pub conflicted: bool,
+    #[serde(default)]
+    pub divergent: bool,
+    #[serde(default)]
+    pub stale: bool,
     pub in_progress: bool,
     pub detached: bool,
     pub no_remote: bool,
@@ -324,7 +437,13 @@ impl Flags {
     /// Nothing outstanding in the working tree or against the upstream. Says
     /// nothing about releases; that is [`ReleaseState`].
     pub fn clean(&self) -> bool {
-        !self.dirty && !self.unpushed && !self.conflicted && !self.in_progress && !self.error
+        !self.dirty
+            && !self.unpushed
+            && !self.conflicted
+            && !self.divergent
+            && !self.stale
+            && !self.in_progress
+            && !self.error
     }
 }
 
@@ -462,6 +581,11 @@ pub struct RepoStatus {
     /// agrees about the release state without going back to disk.
     #[serde(default)]
     pub hold: Option<Hold>,
+
+    /// Which backend owns this repo. Omitted when serialized for git repos so
+    /// existing cache files and JSON outputs stay unchanged.
+    #[serde(default, skip_serializing_if = "VcsKind::is_git")]
+    pub vcs: VcsKind,
 }
 
 impl RepoStatus {
@@ -478,6 +602,7 @@ impl RepoStatus {
             work_key: None,
             visibility: None,
             hold: None,
+            vcs: VcsKind::Git,
         }
     }
 
@@ -599,10 +724,14 @@ impl RepoStatus {
     pub fn flags(&self) -> Flags {
         let work = self.work.as_ref();
         let refs = self.refs.as_ref();
+        let jj_attn = refs.and_then(|r| r.jj.as_ref()).map(|j| &j.attention);
         Flags {
             dirty: work.map(|w| w.is_dirty()).unwrap_or(false),
             unpushed: refs.map(|r| r.unpushed() > 0).unwrap_or(false),
-            conflicted: work.map(|w| w.conflicts > 0).unwrap_or(false),
+            conflicted: work.map(|w| w.conflicts > 0).unwrap_or(false)
+                || jj_attn.is_some_and(|a| a.has_conflicts()),
+            divergent: jj_attn.is_some_and(|a| a.divergent_changes > 0),
+            stale: jj_attn.is_some_and(|a| a.stale_working_copy),
             in_progress: refs.map(|r| r.operation.is_some()).unwrap_or(false),
             detached: refs
                 .map(|r| matches!(r.head, Head::Detached { .. }))
@@ -675,6 +804,9 @@ impl RepoStatus {
     /// shows, because it sits next to BRANCH and has to mean the same branch
     /// BRANCH names. Zero on a detached HEAD: there is no branch to be ahead.
     pub fn branch_unpushed(&self) -> u32 {
+        if let Some(jj) = self.refs.as_ref().and_then(|r| r.jj.as_ref()) {
+            return jj.unpushed;
+        }
         self.refs
             .as_ref()
             .and_then(|r| r.current_branch())
@@ -686,11 +818,33 @@ impl RepoStatus {
     /// per-branch half of [`Self::behind_total`], for the same reason as
     /// [`Self::branch_unpushed`].
     pub fn branch_behind(&self) -> u32 {
+        if let Some(jj) = self.refs.as_ref().and_then(|r| r.jj.as_ref()) {
+            return jj.behind.unwrap_or(0);
+        }
         self.refs
             .as_ref()
             .and_then(|r| r.current_branch())
             .map(|b| b.behind)
             .unwrap_or(0)
+    }
+
+    /// True when the BEHIND column should render `?`: for git repos when
+    /// nothing has ever fetched, and for jj repos when `behind_revset` could
+    /// not identify a target (empty or `root()`).
+    pub fn behind_unknown(&self) -> bool {
+        if let Some(jj) = self.refs.as_ref().and_then(|r| r.jj.as_ref()) {
+            return jj.behind.is_none();
+        }
+        self.behind_total() == 0 && self.never_fetched()
+    }
+
+    /// Whether a jj repo is colocated with a git repository.
+    pub fn is_colocated_jj(&self) -> bool {
+        self.refs
+            .as_ref()
+            .and_then(|r| r.jj.as_ref())
+            .map(|j| j.is_colocated)
+            .unwrap_or_else(|| self.root.join(".git").exists())
     }
 
     /// True when a branch you don't have checked out is ahead of its upstream.
@@ -721,6 +875,9 @@ impl RepoStatus {
     /// with no remote at all is not in this state -- there is nothing to be
     /// behind.
     pub fn never_fetched(&self) -> bool {
+        if self.vcs.is_jj() {
+            return false;
+        }
         match self.refs.as_ref() {
             Some(refs) => refs.remote_url.is_some() && refs.fetched_at.is_none(),
             None => false,
@@ -749,12 +906,26 @@ impl RepoStatus {
             .or_else(|| refs.current_branch().map(|b| b.sha.as_str()))
     }
 
+    /// The commit a manual hold pins to: HEAD for git repos, and `@-` (or
+    /// sorted parent commit ids for a merge `@`) for jj repos so editing `@`
+    /// keeps the hold active until `jj new` or rewriting `@-`.
+    pub fn hold_pin_sha(&self) -> Option<&str> {
+        if self.vcs.is_jj() {
+            return self
+                .refs
+                .as_ref()
+                .and_then(|r| r.jj.as_ref())
+                .and_then(|j| j.hold_pin.as_deref());
+        }
+        self.head_sha()
+    }
+
     /// Whether the hold on this repo still covers what's checked out. A hold
     /// placed at a commit that HEAD has since moved past is spent: it stays in
     /// the file so `drydock holds` can say it lifted, and suppresses nothing.
     pub fn hold_active(&self) -> bool {
         match &self.hold {
-            Some(hold) => hold.covers(self.head_sha()),
+            Some(hold) => hold.covers(self.hold_pin_sha()),
             None => false,
         }
     }
@@ -797,6 +968,10 @@ impl RepoStatus {
             "error"
         } else if f.conflicted {
             "conflict"
+        } else if f.divergent {
+            "divergent"
+        } else if f.stale {
+            "stale wc"
         } else if f.in_progress {
             self.refs
                 .as_ref()

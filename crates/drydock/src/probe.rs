@@ -21,7 +21,8 @@ use crate::config::Config;
 use crate::discover::{self, Discovered};
 use crate::git;
 use crate::hold::{self, Holds};
-use crate::model::{RepoStatus, VisibilityInfo};
+use crate::jj;
+use crate::model::{RepoStatus, VcsKind, VisibilityInfo};
 use crate::provider;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,6 +69,7 @@ pub struct Timings {
     pub work_cached: usize,
     pub fetched: usize,
     pub fetch_failed: usize,
+    pub fetch_skipped_jj: usize,
 }
 
 pub struct Fleet {
@@ -100,11 +102,31 @@ pub enum WorkOutcome {
     Skipped,
 }
 
-/// Tier 1 for one repo. On failure the cached values are carried forward, since
-/// a stale row beats a blank one.
-async fn fill_refs(status: &mut RepoStatus, cfg: &Config, cached: Option<&RepoStatus>) -> bool {
+/// Tier 1 for one repo using a precomputed shared jj repo snapshot when
+/// available. On failure the cached values are carried forward, since a stale
+/// row beats a blank one.
+pub(crate) async fn fill_refs_with_shared(
+    status: &mut RepoStatus,
+    cfg: &Config,
+    cached: Option<&RepoStatus>,
+    shared: Option<&Result<jj::JjSharedRepo, String>>,
+) -> bool {
+    // Enforce the feature flag defensively so a stale cached row can never
+    // dispatch to jj while `[jj] enabled = false`.
+    if !cfg.jj.enabled && status.vcs.is_jj() {
+        status.vcs = VcsKind::Git;
+    }
+    let cached = cached.filter(|prev| prev.vcs == status.vcs);
     status.refs_probed_at = git::now_unix();
-    match git::probe_refs(&status.root, cfg).await {
+    let result = match status.vcs {
+        VcsKind::Git => git::probe_refs(&status.root, cfg).await,
+        VcsKind::Jj => match shared {
+            Some(Ok(s)) => jj::probe_workspace_refs(&status.root, s, cfg).await,
+            Some(Err(msg)) => Err(anyhow::anyhow!("{msg}")),
+            None => jj::probe_refs(&status.root, cfg).await,
+        },
+    };
+    match result {
         Ok(refs) => {
             status.refs = Some(refs);
             true
@@ -122,6 +144,10 @@ async fn fill_refs(status: &mut RepoStatus, cfg: &Config, cached: Option<&RepoSt
     }
 }
 
+async fn fill_refs(status: &mut RepoStatus, cfg: &Config, cached: Option<&RepoStatus>) -> bool {
+    fill_refs_with_shared(status, cfg, cached, None).await
+}
+
 /// Cached counts go stale even when the key still matches: editing a tracked
 /// file touches neither HEAD nor the index, so the key alone would call an
 /// edited-but-unstaged repo clean forever. The key is what makes a sweep cheap,
@@ -137,7 +163,7 @@ fn work_expired(prev: &RepoStatus, cfg: &Config, now: i64) -> bool {
 ///
 /// `force` skips that reuse. The watcher passes it, because a filesystem event
 /// is direct evidence the working tree moved — evidence the key cannot carry.
-async fn fill_work(
+pub(crate) async fn fill_work(
     status: &mut RepoStatus,
     cfg: &Config,
     cached: Option<&RepoStatus>,
@@ -150,6 +176,70 @@ async fn fill_work(
     // repo that is behaving exactly as intended.
     if status.is_bare() {
         return WorkOutcome::Skipped;
+    }
+
+    if !cfg.jj.enabled && status.vcs.is_jj() {
+        status.vcs = VcsKind::Git;
+    }
+    let cached = cached.filter(|prev| prev.vcs == status.vcs);
+
+    if status.vcs.is_jj() {
+        let key = jj::work_key(&status.root, cfg.jj.snapshot);
+        let prev_stale = cached
+            .and_then(|prev| prev.refs.as_ref())
+            .and_then(|r| r.jj.as_ref())
+            .is_some_and(|j| j.attention.stale_working_copy);
+        if !force {
+            if let Some(prev) = cached {
+                if prev.work.is_some()
+                    && prev.work_key.as_ref() == Some(&key)
+                    && !work_expired(prev, cfg, git::now_unix())
+                {
+                    status.work = prev.work.clone();
+                    status.work_key = Some(key);
+                    status.work_probed_at = prev.work_probed_at;
+                    // Preserve stale_working_copy across cached sweeps because
+                    // tier-1 runs with `--ignore-working-copy`.
+                    if let Some(jj_info) = status.refs.as_mut().and_then(|r| r.jj.as_mut()) {
+                        jj_info.attention.stale_working_copy = prev_stale;
+                    }
+                    return WorkOutcome::Cached;
+                }
+            }
+        }
+        if tier == Tier::Refs {
+            if let Some(prev) = cached {
+                status.work = prev.work.clone();
+                status.work_key = prev.work_key.clone();
+                status.work_probed_at = prev.work_probed_at;
+                if let Some(jj_info) = status.refs.as_mut().and_then(|r| r.jj.as_mut()) {
+                    jj_info.attention.stale_working_copy = prev_stale;
+                }
+            }
+            return WorkOutcome::Skipped;
+        }
+        let _permit = work_permit.acquire().await;
+        return match jj::probe_work(&status.root, &cfg.status, cfg.jj.snapshot).await {
+            Ok((work, stale)) => {
+                status.work = Some(work);
+                let stored_key = if cfg.jj.snapshot == crate::config::JjSnapshotMode::Record {
+                    // Record mode advances op_heads during the probe itself.
+                    jj::work_key(&status.root, cfg.jj.snapshot)
+                } else {
+                    key
+                };
+                status.work_key = Some(stored_key);
+                if let Some(jj_info) = status.refs.as_mut().and_then(|r| r.jj.as_mut()) {
+                    jj_info.attention.stale_working_copy = stale;
+                }
+                status.work_probed_at = git::now_unix();
+                WorkOutcome::Scanned
+            }
+            Err(err) => {
+                status.error = Some(format!("{err:#}"));
+                WorkOutcome::Skipped
+            }
+        };
     }
 
     let head_sha = status
@@ -245,7 +335,7 @@ fn visibility_fallback(
 /// about the remote URL, not something that costs a network call to know, so
 /// there's no reason to gate them behind the same flag that gates actual
 /// provider calls.
-async fn fill_visibility(
+pub(crate) async fn fill_visibility(
     status: &mut RepoStatus,
     cfg: &Config,
     cached: Option<&RepoStatus>,
@@ -362,6 +452,13 @@ pub struct FetchReport {
     pub attempted: usize,
     /// How many of those failed -- unreachable, needed credentials, timed out.
     pub failed: usize,
+    /// Unique jj repos skipped because `[jj] fetch_fleet` is false.
+    pub skipped_jj: usize,
+}
+
+enum FetchTarget {
+    Git(PathBuf),
+    Jj(PathBuf),
 }
 
 /// Fetch every one of these repos that has a remote, bounded by
@@ -377,31 +474,63 @@ pub struct FetchReport {
 /// wants a password, or times out leaves that repo's counts exactly as stale
 /// as they already were, which is strictly better than abandoning the sweep.
 pub async fn fetch_all(cfg: Arc<Config>, roots: Vec<PathBuf>) -> FetchReport {
-    let with_remotes: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
-        roots
-            .into_iter()
-            .filter(|root| git::quick_remote_url(root).is_some())
-            .collect()
+    let jj_enabled = cfg.jj.enabled;
+    let jj_fetch_fleet = cfg.jj.fetch_fleet;
+    let (targets, skipped_jj): (Vec<FetchTarget>, usize) = tokio::task::spawn_blocking(move || {
+        use std::collections::HashSet;
+
+        let mut targets = Vec::new();
+        let mut seen_jj_repos = HashSet::new();
+        let mut skipped_jj = 0usize;
+        for root in roots {
+            if jj_enabled && root.join(".jj").exists() {
+                if jj::quick_remote_url(&root).is_none() {
+                    continue;
+                }
+                let repo_id = jj::resolve_repo_dir(&root).unwrap_or_else(|_| root.clone());
+                if !seen_jj_repos.insert(repo_id) {
+                    continue;
+                }
+                if jj_fetch_fleet {
+                    targets.push(FetchTarget::Jj(root));
+                } else {
+                    skipped_jj += 1;
+                }
+            } else if git::quick_remote_url(&root).is_some() {
+                targets.push(FetchTarget::Git(root));
+            }
+        }
+        (targets, skipped_jj)
     })
     .await
     .unwrap_or_default();
 
-    if with_remotes.is_empty() {
-        return FetchReport::default();
+    if targets.is_empty() {
+        return FetchReport {
+            skipped_jj,
+            ..FetchReport::default()
+        };
     }
 
     let timeout = cfg.remote_timeout();
     let limit = Arc::new(Semaphore::new(cfg.remote.concurrency.max(1)));
     let failed = Arc::new(AtomicUsize::new(0));
+    let attempted = targets.len();
     let mut set = JoinSet::new();
 
-    for root in &with_remotes {
-        let root = root.clone();
+    for target in targets {
         let limit = limit.clone();
         let failed = failed.clone();
         set.spawn(async move {
             let _permit = limit.acquire().await;
-            if let Err(err) = git::fetch(&root, timeout).await {
+            let res = match target {
+                FetchTarget::Git(ref root) => git::fetch(root, timeout).await,
+                FetchTarget::Jj(ref root) => jj::fetch(root, timeout).await.map(|_| ()),
+            };
+            if let Err(err) = res {
+                let root = match &target {
+                    FetchTarget::Git(r) | FetchTarget::Jj(r) => r,
+                };
                 tracing::debug!(
                     repo = %root.display(),
                     error = %format!("{err:#}"),
@@ -414,8 +543,9 @@ pub async fn fetch_all(cfg: Arc<Config>, roots: Vec<PathBuf>) -> FetchReport {
     while set.join_next().await.is_some() {}
 
     FetchReport {
-        attempted: with_remotes.len(),
+        attempted,
         failed: failed.load(Ordering::Relaxed),
+        skipped_jj,
     }
 }
 
@@ -436,6 +566,7 @@ pub async fn probe_one(
     force: bool,
 ) -> RepoStatus {
     let mut status = RepoStatus::new(d.root.clone(), d.group.clone(), d.name.clone());
+    status.vcs = d.vcs;
     let unlimited = Semaphore::new(1);
     if fill_refs(&mut status, cfg, cached).await {
         fill_work(&mut status, cfg, cached, tier, force, &unlimited).await;
@@ -459,6 +590,19 @@ pub async fn sweep(
     cfg: Arc<Config>,
     tier: Tier,
     fetch: Fetch,
+    tx: Option<mpsc::UnboundedSender<Event>>,
+) -> Result<Fleet> {
+    sweep_with_cache(cfg, tier, fetch, None, tx).await
+}
+
+/// Like [`sweep`], but seeds tier-2 reuse from an optional in-memory cache
+/// snapshot so live dashboards do not overwrite watcher updates with older
+/// disk cache entries.
+pub async fn sweep_with_cache(
+    cfg: Arc<Config>,
+    tier: Tier,
+    fetch: Fetch,
+    seed_cache: Option<HashMap<PathBuf, RepoStatus>>,
     tx: Option<mpsc::UnboundedSender<Event>>,
 ) -> Result<Fleet> {
     let started = Instant::now();
@@ -501,6 +645,7 @@ pub async fn sweep(
         timings.fetch = t0.elapsed();
         timings.fetched = report.attempted;
         timings.fetch_failed = report.failed;
+        timings.fetch_skipped_jj = report.skipped_jj;
         emit(
             &tx,
             Event::Phase {
@@ -510,7 +655,10 @@ pub async fn sweep(
         );
     }
 
-    let cached = cache::load();
+    let cached = match seed_cache {
+        Some(map) => cache::filter_compatible(map, cfg.jj.enabled),
+        None => cache::load_for(&cfg),
+    };
     // Read once per sweep rather than once per repo: holds are a handful of
     // lines, and a repo's hold has to be on it before the row is emitted or
     // the dashboard paints "needs release" for a moment first.
@@ -578,7 +726,22 @@ pub async fn sweep_repos(
     let started = Instant::now();
 
     let mut set: JoinSet<RepoStatus> = JoinSet::new();
+
+    // Partition valid jj workspaces by canonical `.jj/repo` so repo-wide graph
+    // queries run once per repository and fan out across sibling workspaces.
+    let mut jj_groups: HashMap<PathBuf, Vec<Discovered>> = HashMap::new();
+    let mut singles: Vec<Discovered> = Vec::new();
     for d in items {
+        if cfg.jj.enabled && d.vcs.is_jj() {
+            if let Ok(repo_id) = jj::resolve_repo_dir(&d.root) {
+                jj_groups.entry(repo_id).or_default().push(d);
+                continue;
+            }
+        }
+        singles.push(d);
+    }
+
+    for d in singles {
         let cfg = cfg.clone();
         let cached = cached.clone();
         let refs_sem = refs_sem.clone();
@@ -593,6 +756,7 @@ pub async fn sweep_repos(
         set.spawn(async move {
             let previous = cached.get(&d.root);
             let mut status = RepoStatus::new(d.root.clone(), d.group.clone(), d.name.clone());
+            status.vcs = d.vcs;
             status.hold = holds.get(&d.root).cloned();
 
             let ok = {
@@ -620,6 +784,71 @@ pub async fn sweep_repos(
             emit(&tx, Event::Work(Box::new(status.clone())));
             status
         });
+    }
+
+    for (_repo_id, mut group) in jj_groups {
+        // Prefer the main workspace as representative so colocated git refs are
+        // checked from the primary checkout when available.
+        group.sort_by_key(|d| jj::workspace_origin(&d.root).is_some());
+        let rep_root = group[0].root.clone();
+        let cfg_shared = cfg.clone();
+        let refs_sem_shared = refs_sem.clone();
+        let shared = Arc::new(tokio::sync::OnceCell::<Result<jj::JjSharedRepo, String>>::new());
+
+        for d in group {
+            let cfg = cfg.clone();
+            let cfg_shared = cfg_shared.clone();
+            let rep_root = rep_root.clone();
+            let shared = shared.clone();
+            let refs_sem_shared = refs_sem_shared.clone();
+            let cached = cached.clone();
+            let refs_sem = refs_sem.clone();
+            let work_sem = work_sem.clone();
+            let visibility_sem = visibility_sem.clone();
+            let refs_ms = refs_ms.clone();
+            let scanned = scanned.clone();
+            let from_cache = from_cache.clone();
+            let holds = holds.clone();
+            let tx = tx.clone();
+
+            set.spawn(async move {
+                let shared_res = shared
+                    .get_or_init(|| async {
+                        let _permit = refs_sem_shared.acquire().await;
+                        jj::probe_shared_repo(&rep_root, &cfg_shared)
+                            .await
+                            .map_err(|e| format!("{e:#}"))
+                    })
+                    .await;
+
+                let previous = cached.get(&d.root);
+                let mut status = RepoStatus::new(d.root.clone(), d.group.clone(), d.name.clone());
+                status.vcs = d.vcs;
+                status.hold = holds.get(&d.root).cloned();
+
+                let ok = {
+                    let _permit = refs_sem.acquire().await;
+                    fill_refs_with_shared(&mut status, &cfg, previous, Some(shared_res)).await
+                };
+                refs_ms.fetch_max(started.elapsed().as_millis() as u64, Ordering::Relaxed);
+                emit(&tx, Event::Refs(Box::new(status.clone())));
+
+                if ok {
+                    match fill_work(&mut status, &cfg, previous, tier, false, &work_sem).await {
+                        WorkOutcome::Scanned => {
+                            scanned.fetch_add(1, Ordering::Relaxed);
+                        }
+                        WorkOutcome::Cached => {
+                            from_cache.fetch_add(1, Ordering::Relaxed);
+                        }
+                        WorkOutcome::Skipped => {}
+                    }
+                }
+                fill_visibility(&mut status, &cfg, previous, &visibility_sem).await;
+                emit(&tx, Event::Work(Box::new(status.clone())));
+                status
+            });
+        }
     }
 
     let mut out = Vec::with_capacity(set.len());
@@ -671,6 +900,7 @@ mod tests {
             root: PathBuf::from("/p").join(group).join("r"),
             group: group.to_string(),
             name: "r".into(),
+            vcs: crate::model::VcsKind::Git,
         };
         let acme = repo("acme");
         let other = repo("other");
@@ -703,6 +933,7 @@ mod tests {
             is_bare,
             is_shallow: false,
             worktree_of: None,
+            jj: None,
         });
         status
     }
@@ -872,6 +1103,7 @@ mod tests {
             is_bare: false,
             is_shallow: false,
             worktree_of: None,
+            jj: None,
         });
         status
     }

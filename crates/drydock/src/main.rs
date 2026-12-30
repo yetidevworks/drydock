@@ -9,6 +9,7 @@ mod fmt;
 mod gh;
 mod git;
 mod hold;
+mod jj;
 mod model;
 mod paths;
 mod probe;
@@ -155,7 +156,24 @@ fn announce_fetch(fetch: &Fetch) {
 /// reports whatever its last fetch left, and silently passing that off as
 /// checked is the thing this whole flag exists to stop.
 fn print_fetch_note(timings: &probe::Timings) {
+    if timings.fetched == 0 && timings.fetch_skipped_jj == 0 {
+        return;
+    }
+    let skipped = if timings.fetch_skipped_jj > 0 {
+        format!(
+            "skipped {} jj repo{} (set [jj] fetch_fleet = true to include)",
+            timings.fetch_skipped_jj,
+            if timings.fetch_skipped_jj == 1 {
+                ""
+            } else {
+                "s"
+            }
+        )
+    } else {
+        String::new()
+    };
     if timings.fetched == 0 {
+        eprintln!("drydock: {skipped}");
         return;
     }
     let failed = if timings.fetch_failed > 0 {
@@ -166,8 +184,13 @@ fn print_fetch_note(timings: &probe::Timings) {
     } else {
         String::new()
     };
+    let tail = if skipped.is_empty() {
+        String::new()
+    } else {
+        format!("; {skipped}")
+    };
     eprintln!(
-        "drydock: fetched {} repos in {}{failed}",
+        "drydock: fetched {} repos in {}{failed}{tail}",
         timings.fetched,
         fmt::duration(timings.fetch)
     );
@@ -250,7 +273,7 @@ async fn cmd_list(args: ListArgs, roots: &[String]) -> Result<()> {
     let columns = cfg.columns();
 
     let repos: Vec<RepoStatus> = if args.cached {
-        let mut repos: Vec<RepoStatus> = cache::load().into_values().collect();
+        let mut repos: Vec<RepoStatus> = cache::load_for(&cfg).into_values().collect();
         repos.sort_by(|a, b| a.root.cmp(&b.root));
         // The cache carries whatever holds were on these rows when it was
         // written, which is one `drydock hold` out of date the moment one is
@@ -295,15 +318,16 @@ async fn cmd_list(args: ListArgs, roots: &[String]) -> Result<()> {
 
 async fn cmd_status(path: Option<String>, json: bool, roots: &[String]) -> Result<()> {
     let cfg = load_config(roots);
-    let root = resolve_repo(path)?;
+    let (root, vcs) = resolve_repo(path, cfg.jj.enabled)?;
 
     let (group, name) = split_for_display(&cfg, &root);
     let discovered = discover::Discovered {
         root: root.clone(),
         group,
         name,
+        vcs,
     };
-    let cached = cache::load();
+    let cached = cache::load_for(&cfg);
     // Forced: one repo asked about by name is worth the scan, and a cached
     // "clean" for a tree the caller just edited is the wrong answer.
     let mut status = probe::probe_one(&discovered, &cfg, cached.get(&root), Tier::Full, true).await;
@@ -490,6 +514,96 @@ async fn cmd_scan(fast: bool, no_cache: bool, fetch: bool, roots: &[String]) -> 
 /// added or removed, and the only place that change shows is the family's
 /// list. A path that has already gone is fine: its cached rows are dropped,
 /// and whatever repo they were worktrees of is refreshed in their place.
+/// Resolve the combined worktree/workspace family for a checkout, unioning
+/// git worktrees and jj workspaces around their shared canonical origin.
+///
+/// For pure git checkouts, preserves the strict `has no readable .git` error.
+async fn resolve_combined_family(
+    root: &Path,
+    vcs: model::VcsKind,
+    jj_enabled: bool,
+) -> Result<git::Family> {
+    if !vcs.is_jj() {
+        let mut fam = git::worktree_family(root)
+            .ok_or_else(|| anyhow!("{} has no readable .git", paths::contract(root)))?;
+        if jj_enabled && fam.origin.join(".jj").exists() {
+            if let Some(jj_fam) = jj::workspace_family(&fam.origin).await {
+                for member in jj_fam.members {
+                    if !fam.members.contains(&member) {
+                        fam.members.push(member);
+                    }
+                }
+            }
+        }
+        return Ok(fam);
+    }
+
+    let origin = jj::workspace_origin(root)
+        .unwrap_or_else(|| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
+    let mut members: Vec<PathBuf> = match jj::workspace_family(root).await {
+        Some(fam) => fam.members,
+        None => {
+            let mut fallback = Vec::new();
+            let canonical_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+            if origin.exists() {
+                fallback.push(origin.clone());
+            }
+            if canonical_root != origin && canonical_root.exists() {
+                fallback.push(canonical_root);
+            }
+            fallback
+        }
+    };
+    if origin.join(".git").exists() {
+        if let Some(git_fam) = git::worktree_family(&origin) {
+            for member in git_fam.members {
+                if !members.contains(&member) {
+                    members.push(member);
+                }
+            }
+        }
+    }
+    members.retain(|p| *p != origin);
+    members.sort();
+    members.dedup();
+    let mut all = Vec::with_capacity(members.len() + 1);
+    if origin.exists() {
+        all.push(origin.clone());
+    }
+    all.extend(members);
+    Ok(git::Family {
+        origin,
+        members: all,
+    })
+}
+
+/// Whether a cached sibling row is genuinely gone from disk or detached from
+/// its former origin (so live siblings omitted by a partial list are kept).
+fn is_sibling_gone(status: &RepoStatus, origin: &Path) -> bool {
+    if !status.root.exists() {
+        return true;
+    }
+    if status.vcs.is_jj() {
+        if !status.root.join(".jj").exists() {
+            return true;
+        }
+        let origin_repo_id = jj::resolve_repo_dir(origin).ok();
+        let member_repo_id = jj::resolve_repo_dir(&status.root).ok();
+        if let (Some(o), Some(m)) = (origin_repo_id, member_repo_id) {
+            return o != m;
+        }
+        false
+    } else {
+        if !status.root.join(".git").exists() {
+            return true;
+        }
+        match git::worktree_family(&status.root) {
+            Some(fam) => fam.origin != origin,
+            None => false,
+        }
+    }
+}
+
 async fn cmd_scan_one(
     path: &str,
     fast: bool,
@@ -500,18 +614,16 @@ async fn cmd_scan_one(
     let cfg = load_config(roots);
     let started = std::time::Instant::now();
     let target = canonical_or_nearest(&paths::expand(path));
-    let mut cache = cache::load();
+    let mut cache = cache::load_for(&cfg);
 
     // What the refresh replaces: rows for the gone path, and every family
     // touched, found again from what's on disk now.
     let mut dropped: Vec<RepoStatus> = Vec::new();
     let mut families: Vec<git::Family> = Vec::new();
     if target.exists() {
-        let root = find_repo_root(&target)
-            .ok_or_else(|| anyhow!("No git repo at or above {}", paths::contract(&target)))?;
-        let family = git::worktree_family(&root)
-            .ok_or_else(|| anyhow!("{} has no readable .git", paths::contract(&root)))?;
-        families.push(family);
+        let (root, vcs) = find_repo_root(&target, cfg.jj.enabled)
+            .ok_or_else(|| anyhow!("{}", missing_repo_message(&target, cfg.jj.enabled)))?;
+        families.push(resolve_combined_family(&root, vcs, cfg.jj.enabled).await?);
     } else {
         let gone: Vec<PathBuf> = cache
             .keys()
@@ -526,9 +638,20 @@ async fn cmd_scan_one(
         }
         for root in gone {
             let status = cache.remove(&root).expect("listed from the cache");
-            if let Some(family) = status.worktree_of().and_then(git::worktree_family) {
-                if !families.contains(&family) {
-                    families.push(family);
+            if let Some(origin) = status.worktree_of() {
+                if origin.exists() {
+                    let origin_vcs = if cfg.jj.enabled && origin.join(".jj").exists() {
+                        model::VcsKind::Jj
+                    } else {
+                        model::VcsKind::Git
+                    };
+                    if let Ok(family) =
+                        resolve_combined_family(origin, origin_vcs, cfg.jj.enabled).await
+                    {
+                        if !families.contains(&family) {
+                            families.push(family);
+                        }
+                    }
                 }
             }
             dropped.push(status);
@@ -539,6 +662,9 @@ async fn cmd_scan_one(
     let mut unlisted: Vec<PathBuf> = Vec::new();
     for family in &families {
         for member in &family.members {
+            if wanted.iter().any(|d| d.root == *member) {
+                continue;
+            }
             match discover::admit(&cfg, member) {
                 Some(d) => wanted.push(d),
                 None => unlisted.push(member.clone()),
@@ -548,7 +674,8 @@ async fn cmd_scan_one(
 
     // Take every cached row for these families out. A member that's still
     // listed keeps its row as the probe's previous answer, which is what lets
-    // an unchanged working tree skip its scan; one that's gone is reported.
+    // an unchanged working tree skip its scan; only a row genuinely gone from
+    // disk or detached from its origin is reported as dropped.
     let mut previous: std::collections::HashMap<PathBuf, RepoStatus> = Default::default();
     let stale: Vec<PathBuf> = cache
         .values()
@@ -567,8 +694,19 @@ async fn cmd_scan_one(
             if !no_cache {
                 previous.insert(root, status);
             }
-        } else if !families.iter().any(|f| f.members.contains(&root)) {
-            dropped.push(status);
+        } else if let Some(fam) = families.iter().find(|f| {
+            f.members.contains(&status.root)
+                || status.root == f.origin
+                || status.worktree_of() == Some(f.origin.as_path())
+        }) {
+            if is_sibling_gone(&status, &fam.origin) {
+                dropped.push(status);
+            } else {
+                // Keep live siblings omitted by a partial or single-backend list.
+                cache.insert(root, status);
+            }
+        } else {
+            cache.insert(root, status);
         }
     }
 
@@ -645,6 +783,12 @@ async fn cmd_scan_one(
                 count_of("repo", report.failed)
             );
         }
+        if report.skipped_jj > 0 {
+            eprintln!(
+                "drydock: skipped {} (set [jj] fetch_fleet = true to include)",
+                count_of("jj repo", report.skipped_jj)
+            );
+        }
     }
     Ok(())
 }
@@ -690,34 +834,48 @@ async fn cmd_groups(json: bool, roots: &[String]) -> Result<()> {
 
 /// Find a repo the way `status` does, so every command that takes a path
 /// agrees about what "." means and about which root a hold is filed under.
-fn resolve_repo(path: Option<String>) -> Result<PathBuf> {
+fn resolve_repo(path: Option<String>, jj_enabled: bool) -> Result<(PathBuf, model::VcsKind)> {
     let start = match path {
         Some(p) => paths::expand(&p),
         None => std::env::current_dir().context("Reading the current directory")?,
     };
     let start = start.canonicalize().unwrap_or(start);
-    find_repo_root(&start)
-        .ok_or_else(|| anyhow!("No git repo at or above {}", paths::contract(&start)))
+    find_repo_root(&start, jj_enabled)
+        .ok_or_else(|| anyhow!("{}", missing_repo_message(&start, jj_enabled)))
+}
+
+fn missing_repo_message(path: &Path, jj_enabled: bool) -> String {
+    if jj_enabled {
+        format!("No git or jj repo at or above {}", paths::contract(path))
+    } else {
+        format!("No git repo at or above {}", paths::contract(path))
+    }
 }
 
 /// Probe one repo's refs. Tier 1 only: a hold is about commits and tags, and
 /// nothing here needs a working-tree scan.
 async fn probe_refs_only(cfg: &config::Config, root: &Path) -> RepoStatus {
     let (group, name) = split_for_display(cfg, root);
+    let vcs = if cfg.jj.enabled && root.join(".jj").exists() {
+        model::VcsKind::Jj
+    } else {
+        model::VcsKind::Git
+    };
     let discovered = discover::Discovered {
         root: root.to_path_buf(),
         group,
         name,
+        vcs,
     };
     probe::probe_one(&discovered, cfg, None, Tier::Refs, true).await
 }
 
 async fn cmd_hold(path: Option<String>, note: Option<String>, roots: &[String]) -> Result<()> {
     let cfg = load_config(roots);
-    let root = resolve_repo(path)?;
+    let (root, _) = resolve_repo(path, cfg.jj.enabled)?;
     let status = probe_refs_only(&cfg, &root).await;
 
-    let Some(sha) = status.head_sha().map(|s| s.to_string()) else {
+    let Some(sha) = status.hold_pin_sha().map(|s| s.to_string()) else {
         return Err(anyhow!("{} has no commits to hold", paths::contract(&root)));
     };
     // Holding a repo with nothing past its tag would place something that can
@@ -774,8 +932,9 @@ fn commits_note(count: u32) -> String {
     format!("{count} commit{}", if count == 1 { "" } else { "s" })
 }
 
-async fn cmd_unhold(path: Option<String>, _roots: &[String]) -> Result<()> {
-    let root = resolve_repo(path)?;
+async fn cmd_unhold(path: Option<String>, roots: &[String]) -> Result<()> {
+    let cfg = load_config(roots);
+    let (root, _) = resolve_repo(path, cfg.jj.enabled)?;
     let mut holds = hold::load();
     match holds.remove(&root) {
         Some(held) => {
@@ -804,7 +963,7 @@ struct HeldRepo {
 impl HeldRepo {
     fn active(&self) -> bool {
         match &self.status {
-            Some(status) => self.hold.covers(status.head_sha()),
+            Some(status) => self.hold.covers(status.hold_pin_sha()),
             None => false,
         }
     }
@@ -812,7 +971,7 @@ impl HeldRepo {
     fn state(&self) -> &'static str {
         match &self.status {
             None => "repo is gone",
-            Some(status) if self.hold.covers(status.head_sha()) => "holding",
+            Some(status) if self.hold.covers(status.hold_pin_sha()) => "holding",
             Some(_) => "lifted, HEAD moved",
         }
     }
@@ -869,7 +1028,7 @@ async fn cmd_holds(prune: bool, json: bool, roots: &[String]) -> Result<()> {
                 note: h.hold.note.as_deref(),
                 active: h.active(),
                 state: h.state(),
-                head_sha: h.status.as_ref().and_then(|s| s.head_sha()),
+                head_sha: h.status.as_ref().and_then(|s| s.hold_pin_sha()),
             })
             .collect();
         println!("{}", serde_json::to_string_pretty(&rows)?);
@@ -970,15 +1129,18 @@ fn cmd_config(command: ConfigCommands, roots: &[String]) -> Result<()> {
 }
 
 /// Walk up from a path looking for a checkout.
-fn find_repo_root(start: &Path) -> Option<PathBuf> {
+fn find_repo_root(start: &Path, jj_enabled: bool) -> Option<(PathBuf, model::VcsKind)> {
     let mut current = if start.is_dir() {
         start.to_path_buf()
     } else {
         start.parent()?.to_path_buf()
     };
     loop {
+        if jj_enabled && current.join(".jj").exists() {
+            return Some((current, model::VcsKind::Jj));
+        }
         if current.join(".git").exists() {
-            return Some(current);
+            return Some((current, model::VcsKind::Git));
         }
         current = current.parent()?.to_path_buf();
     }

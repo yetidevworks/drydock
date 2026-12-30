@@ -58,6 +58,8 @@ pub struct Config {
     pub remote: RemoteConfig,
     pub visibility: VisibilityConfig,
     pub release: ReleaseConfig,
+    #[serde(default, skip_serializing_if = "JjConfig::is_default")]
+    pub jj: JjConfig,
     pub ui: UiConfig,
     pub keys: KeysConfig,
 }
@@ -82,6 +84,7 @@ impl Default for Config {
             remote: RemoteConfig::default(),
             visibility: VisibilityConfig::default(),
             release: ReleaseConfig::default(),
+            jj: JjConfig::default(),
             ui: UiConfig::default(),
             keys: KeysConfig::default(),
         }
@@ -240,6 +243,46 @@ impl Default for ReleaseConfig {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum JjSnapshotMode {
+    #[default]
+    Unrecorded,
+    Record,
+    Off,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct JjConfig {
+    /// Enable native Jujutsu (jj) repository detection and probing. Off by
+    /// default so existing git-only fleets see zero behavior change.
+    pub enabled: bool,
+    /// How Tier 2 working-copy probes interact with jj snapshots.
+    pub snapshot: JjSnapshotMode,
+    /// Opt-in for bulk and scheduled fetches of jj repos.
+    pub fetch_fleet: bool,
+    /// Target revset for the BEHIND column.
+    pub behind_revset: String,
+}
+
+impl JjConfig {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+impl Default for JjConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            snapshot: JjSnapshotMode::Unrecorded,
+            fetch_fleet: false,
+            behind_revset: "trunk()".into(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct UiConfig {
@@ -254,6 +297,12 @@ pub struct UiConfig {
     pub editor_command: Vec<String>,
     /// Command used by the git client key, `t` unless `[keys]` moves it.
     pub git_client_command: Vec<String>,
+    /// Optional command used by the client key (`t` unless `[keys]` moves it)
+    /// on `jj` repos, e.g. `["jjui", "{path}"]`. Unset by default so existing
+    /// configs stay unchanged; colocated `jj` repos fall back to
+    /// `git_client_command` when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jj_client_command: Option<Vec<String>>,
     /// Command used by the terminal key, `T` unless `[keys]` moves it, and by
     /// `ctrl-o`.
     pub terminal_command: Vec<String>,
@@ -285,6 +334,7 @@ impl Default for UiConfig {
             default_since: String::new(),
             editor_command: vec!["zed".into(), "{path}".into()],
             git_client_command: vec!["open".into(), "-a".into(), "Tower".into(), "{path}".into()],
+            jj_client_command: None,
             terminal_command: vec![
                 "open".into(),
                 "-a".into(),
@@ -645,5 +695,65 @@ mod tests {
         let back: Config = toml::from_str(&body).unwrap();
         assert_eq!(back.roots, cfg.roots);
         assert_eq!(back.max_depth, cfg.max_depth);
+        assert!(!back.jj.enabled);
+        assert_eq!(back.jj.snapshot, JjSnapshotMode::Unrecorded);
+        assert!(!back.jj.fetch_fleet);
+        assert_eq!(back.jj.behind_revset, "trunk()");
+    }
+
+    #[test]
+    fn existing_config_without_jj_uses_defaults() {
+        let cfg: Config = toml::from_str("roots = [\"~/Projects\"]\n").unwrap();
+        assert!(!cfg.jj.enabled);
+        assert_eq!(cfg.jj.snapshot, JjSnapshotMode::Unrecorded);
+        assert!(!cfg.jj.fetch_fleet);
+        assert_eq!(cfg.jj.behind_revset, "trunk()");
+    }
+
+    #[test]
+    fn jj_client_command_omitted_when_unset_and_round_trips() {
+        let body = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!body.contains("jj_client_command"), "{body}");
+
+        let input = "[ui]\njj_client_command = [\"jjui\", \"{path}\"]\n";
+        let cfg: Config = toml::from_str(input).unwrap();
+        assert_eq!(
+            cfg.ui.jj_client_command,
+            Some(vec!["jjui".to_string(), "{path}".to_string()])
+        );
+        let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+        assert_eq!(back.ui.jj_client_command, cfg.ui.jj_client_command);
+    }
+
+    #[test]
+    fn default_jj_section_is_omitted_from_serialized_config() {
+        let body = toml::to_string_pretty(&Config::default()).unwrap();
+        assert!(!body.contains("[jj]"), "{body}");
+        assert!(!body.contains("behind_revset"), "{body}");
+
+        let mut enabled = Config::default();
+        enabled.jj.enabled = true;
+        enabled.jj.behind_revset = "main@origin".into();
+        let encoded = toml::to_string_pretty(&enabled).unwrap();
+        assert!(encoded.contains("[jj]"), "{encoded}");
+        let back: Config = toml::from_str(&encoded).unwrap();
+        assert!(back.jj.enabled);
+        assert_eq!(back.jj.behind_revset, "main@origin");
+    }
+
+    #[test]
+    fn jj_snapshot_modes_round_trip() {
+        for (raw, expected) in [
+            ("unrecorded", JjSnapshotMode::Unrecorded),
+            ("record", JjSnapshotMode::Record),
+            ("off", JjSnapshotMode::Off),
+        ] {
+            let input = format!("[jj]\nenabled = true\nsnapshot = \"{raw}\"\n");
+            let cfg: Config = toml::from_str(&input).unwrap();
+            assert!(cfg.jj.enabled);
+            assert_eq!(cfg.jj.snapshot, expected);
+            let back: Config = toml::from_str(&toml::to_string_pretty(&cfg).unwrap()).unwrap();
+            assert_eq!(back.jj.snapshot, expected);
+        }
     }
 }

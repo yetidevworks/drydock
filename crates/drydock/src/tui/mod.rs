@@ -180,7 +180,7 @@ pub struct App {
 
 impl App {
     pub fn new(cfg: Arc<Config>) -> Self {
-        let mut repos: Vec<RepoStatus> = cache::load().into_values().collect();
+        let mut repos: Vec<RepoStatus> = cache::load_for(&cfg).into_values().collect();
         repos.sort_by(|a, b| a.root.cmp(&b.root));
         // The cache has whatever holds were on these rows when it was written.
         // The holds file is the authority, and it may have moved since.
@@ -577,6 +577,10 @@ enum Input {
     AutoFetch,
     /// Git answering the history view.
     History(Box<history::Loaded>),
+    /// A status message raised by a background task (e.g. a fetch summary).
+    Notify(String),
+    /// Repos confirmed gone from disk or detached during async reconciliation.
+    RemoveRoots(Vec<PathBuf>),
     Tick,
 }
 
@@ -763,22 +767,41 @@ async fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut A
                 dirty = true;
             }
             Input::AutoFetch => {
-                let roots: Vec<PathBuf> = app
-                    .repos
-                    .iter()
-                    .filter(|r| {
-                        r.refs
-                            .as_ref()
-                            .and_then(|refs| refs.remote_url.as_ref())
-                            .is_some()
-                    })
-                    .map(|r| r.root.clone())
-                    .collect();
-                if !roots.is_empty() {
-                    app.notify(format!("Fetching {} repos in the background", roots.len()));
-                    spawn_fetch(app, &tx, roots);
+                let plan = collect_bulk_fetch_targets(app, 0..app.repos.len());
+                if !plan.roots.is_empty() {
+                    if plan.skipped_jj > 0 {
+                        app.notify(format!(
+                            "Fetching {} repos in the background (skipped {} jj)",
+                            plan.roots.len(),
+                            plan.skipped_jj
+                        ));
+                    } else {
+                        app.notify(format!(
+                            "Fetching {} repos in the background",
+                            plan.roots.len()
+                        ));
+                    }
+                    spawn_fetch(app, &tx, plan.roots);
+                } else if plan.skipped_jj > 0 {
+                    app.notify(format!(
+                        "Skipped {} jj repo{} (set [jj] fetch_fleet = true to include)",
+                        plan.skipped_jj,
+                        if plan.skipped_jj == 1 { "" } else { "s" }
+                    ));
                 }
                 dirty = true;
+            }
+            Input::Notify(msg) => {
+                app.notify(msg);
+                dirty = true;
+            }
+            Input::RemoveRoots(gone) => {
+                if !gone.is_empty() {
+                    app.repos.retain(|r| !gone.contains(&r.root));
+                    app.reindex();
+                    app.recompute();
+                    dirty = true;
+                }
             }
         }
 
@@ -855,6 +878,13 @@ fn start_sweep(app: &mut App, tx: &mpsc::UnboundedSender<Input>, tier: Tier) {
     app.sweep_started = Some(Instant::now());
     let cfg = app.cfg.clone();
     let tx = tx.clone();
+    // Seed sweeps from live in-memory rows so unrecorded watcher updates are
+    // not reverted by older disk cache entries on the next periodic sweep.
+    let seed_cache: HashMap<PathBuf, RepoStatus> = app
+        .repos
+        .iter()
+        .map(|r| (r.root.clone(), r.clone()))
+        .collect();
     tokio::spawn(async move {
         let (ptx, mut prx) = mpsc::unbounded_channel::<probe::Event>();
         let forward = tokio::spawn(async move {
@@ -864,7 +894,10 @@ fn start_sweep(app: &mut App, tx: &mpsc::UnboundedSender<Input>, tier: Tier) {
                 }
             }
         });
-        if let Err(err) = probe::sweep(cfg, tier, probe::Fetch::Skip, Some(ptx)).await {
+        if let Err(err) =
+            probe::sweep_with_cache(cfg, tier, probe::Fetch::Skip, Some(seed_cache), Some(ptx))
+                .await
+        {
             tracing::warn!(error = %format!("{err:#}"), "sweep failed");
         }
         let _ = forward.await;
@@ -874,31 +907,91 @@ fn start_sweep(app: &mut App, tx: &mpsc::UnboundedSender<Input>, tier: Tier) {
 /// Re-probe just the repos the watcher flagged. This is the whole point of
 /// watching: a single repo costs milliseconds, where a full sweep costs seconds.
 fn reprobe_paths(app: &mut App, paths: Vec<PathBuf>, tx: &mpsc::UnboundedSender<Input>) {
-    let mut targets: Vec<(PathBuf, String, String)> = Vec::new();
-    let add = |app: &App, targets: &mut Vec<(PathBuf, String, String)>, path: &PathBuf| {
-        if targets.iter().any(|(root, _, _)| root == path) {
+    let mut targets: Vec<(PathBuf, String, String, crate::model::VcsKind)> = Vec::new();
+    let add = |app: &App,
+               targets: &mut Vec<(PathBuf, String, String, crate::model::VcsKind)>,
+               path: &PathBuf| {
+        if targets.iter().any(|(root, _, _, _)| root == path) {
             return;
         }
         if let Some(&idx) = app.by_root.get(path) {
             let repo = &app.repos[idx];
-            targets.push((repo.root.clone(), repo.group.clone(), repo.name.clone()));
+            // Re-detect backend from disk so converting a repo (e.g.
+            // `jj git init --colocate`) takes effect immediately.
+            let vcs = if app.cfg.jj.enabled && path.join(".jj").exists() {
+                crate::model::VcsKind::Jj
+            } else {
+                crate::model::VcsKind::Git
+            };
+            targets.push((
+                repo.root.clone(),
+                repo.group.clone(),
+                repo.name.clone(),
+                vcs,
+            ));
         } else if let Some(d) = crate::discover::admit(&app.cfg, path) {
             // New since the last sweep: a fresh clone, or a worktree just
             // added. Listed now rather than at the next sweep, as long as the
             // sweep would list it too.
-            targets.push((d.root, d.group, d.name));
+            targets.push((d.root, d.group, d.name, d.vcs));
         }
     };
     let mut gone: Vec<PathBuf> = Vec::new();
+    let mut jj_groups: HashMap<PathBuf, (PathBuf, bool, Vec<RepoStatus>)> = HashMap::new();
+    let mut jj_group_roots: std::collections::HashSet<PathBuf> = std::collections::HashSet::new();
+
     for path in &paths {
         add(app, &mut targets, path);
+
+        // Track jj groups using fast zero-subprocess `.jj/repo` and `op_heads`
+        // reads; actual `jj workspace list` enumeration runs asynchronously so
+        // the TUI event loop can never block or hang.
+        if app.cfg.jj.enabled && path.join(".jj").exists() {
+            if let Ok(repo_id) = crate::jj::resolve_repo_dir(path) {
+                let current_heads = crate::jj::current_op_heads(path);
+                let prev_heads = app.by_root.get(path).and_then(|&idx| {
+                    app.repos[idx]
+                        .work_key
+                        .as_ref()
+                        .and_then(|k| k.jj.as_ref())
+                        .map(|jk| &jk.op_heads)
+                });
+                let heads_changed = prev_heads != Some(&current_heads);
+                let entry = jj_groups
+                    .entry(repo_id.clone())
+                    .or_insert_with(|| (path.clone(), false, Vec::new()));
+                if heads_changed {
+                    entry.1 = true;
+                }
+                if heads_changed {
+                    for repo in &app.repos {
+                        let shares_repo = repo
+                            .refs
+                            .as_ref()
+                            .and_then(|r| r.jj.as_ref())
+                            .is_some_and(|j| j.repo_id == repo_id);
+                        if shares_repo && !entry.2.iter().any(|s| s.root == repo.root) {
+                            entry.2.push(repo.clone());
+                            jj_group_roots.insert(repo.root.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        // Non-colocated jj repos have no git worktree list to reconcile.
+        if !path.join(".git").exists() {
+            continue;
+        }
         // A worktree removed from this repo has no files left to send an
         // event of its own; the watcher reports the repo it was removed from
-        // instead. Settle that repo's worktrees against git's list.
+        // instead. Scope removal strictly to git rows so non-colocated jj
+        // workspaces sharing the same origin are never dropped here.
         if let Some(family) = git::worktree_family(path).filter(|f| &f.origin == path) {
             gone.extend(
                 app.repos
                     .iter()
+                    .filter(|r| r.vcs.is_git())
                     .filter(|r| r.worktree_of() == Some(path.as_path()))
                     .filter(|r| !family.members.contains(&r.root))
                     .map(|r| r.root.clone()),
@@ -918,15 +1011,44 @@ fn reprobe_paths(app: &mut App, paths: Vec<PathBuf>, tx: &mpsc::UnboundedSender<
         app.reindex();
         app.recompute();
     }
-    if targets.is_empty() {
+
+    let mut git_targets: Vec<(PathBuf, String, String, crate::model::VcsKind)> = Vec::new();
+    for (root, group, name, vcs) in targets {
+        if vcs.is_jj() {
+            if let Ok(repo_id) = crate::jj::resolve_repo_dir(&root) {
+                let entry = jj_groups
+                    .entry(repo_id)
+                    .or_insert_with(|| (root.clone(), false, Vec::new()));
+                if !entry.2.iter().any(|s| s.root == root) {
+                    let prev = app
+                        .by_root
+                        .get(&root)
+                        .map(|&i| app.repos[i].clone())
+                        .unwrap_or_else(|| {
+                            let mut r = RepoStatus::new(root.clone(), group, name);
+                            r.vcs = vcs;
+                            r
+                        });
+                    entry.2.push(prev);
+                    jj_group_roots.insert(root);
+                }
+            } else {
+                git_targets.push((root, group, name, vcs));
+            }
+        } else if !jj_group_roots.contains(&root) {
+            git_targets.push((root, group, name, vcs));
+        }
+    }
+
+    if git_targets.is_empty() && jj_groups.is_empty() {
         return;
     }
 
     let cfg = app.cfg.clone();
     let tx = tx.clone();
-    let cached: HashMap<PathBuf, RepoStatus> = targets
+    let cached: HashMap<PathBuf, RepoStatus> = git_targets
         .iter()
-        .filter_map(|(root, _, _)| {
+        .filter_map(|(root, _, _, _)| {
             app.by_root
                 .get(root)
                 .map(|&i| (root.clone(), app.repos[i].clone()))
@@ -934,11 +1056,12 @@ fn reprobe_paths(app: &mut App, paths: Vec<PathBuf>, tx: &mpsc::UnboundedSender<
         .collect();
 
     tokio::spawn(async move {
-        for (root, group, name) in targets {
+        for (root, group, name, vcs) in git_targets {
             let d = crate::discover::Discovered {
                 root: root.clone(),
                 group,
                 name,
+                vcs,
             };
             // Forced: the watcher only flags a repo because a file under it
             // changed, and the cache key would not notice an unstaged edit.
@@ -947,7 +1070,45 @@ fn reprobe_paths(app: &mut App, paths: Vec<PathBuf>, tx: &mpsc::UnboundedSender<
                 .send(Input::Probe(probe::Event::Work(Box::new(status))))
                 .is_err()
             {
-                break;
+                return;
+            }
+        }
+
+        for (repo_id, (representative, heads_changed, mut siblings)) in jj_groups {
+            if heads_changed {
+                if let Some(family) = crate::jj::workspace_family(&representative).await {
+                    let mut remove = Vec::new();
+                    siblings.retain(|sib| {
+                        if family.members.contains(&sib.root) {
+                            return true;
+                        }
+                        let still_same_repo = sib.root.join(".jj").exists()
+                            && crate::jj::resolve_repo_dir(&sib.root).ok().as_ref()
+                                == Some(&repo_id);
+                        if still_same_repo {
+                            // Keep moved workspaces that still point to this repo_id.
+                            true
+                        } else {
+                            remove.push(sib.root.clone());
+                            false
+                        }
+                    });
+                    if !remove.is_empty() {
+                        let _ = tx.send(Input::RemoveRoots(remove));
+                    }
+                    for member in &family.members {
+                        if !siblings.iter().any(|s| s.root == *member) {
+                            if let Some(d) = crate::discover::admit(&cfg, member) {
+                                let mut r = RepoStatus::new(d.root, d.group, d.name);
+                                r.vcs = d.vcs;
+                                siblings.push(r);
+                            }
+                        }
+                    }
+                }
+            }
+            if !siblings.is_empty() {
+                reprobe_jj_siblings(&cfg, &tx, &representative, siblings, true).await;
             }
         }
     });
@@ -1428,6 +1589,60 @@ fn handle_normal_key(app: &mut App, key: KeyEvent, tx: &mpsc::UnboundedSender<In
     }
 }
 
+fn is_jj_repo(cfg: &Config, repo: &RepoStatus) -> bool {
+    repo.vcs.is_jj() || (cfg.jj.enabled && repo.root.join(".jj").exists())
+}
+
+/// Plan for a bulk fetch (`F`, `ctrl-f`, `AutoFetch`): deduplicated roots to
+/// fetch plus the number of unique jj repos skipped due to `fetch_fleet = false`.
+#[derive(Debug, PartialEq, Eq)]
+struct BulkFetchPlan {
+    roots: Vec<PathBuf>,
+    skipped_jj: usize,
+}
+
+fn jj_repo_id_for(repo: &RepoStatus) -> PathBuf {
+    repo.refs
+        .as_ref()
+        .and_then(|r| r.jj.as_ref())
+        .map(|j| j.repo_id.clone())
+        .or_else(|| crate::jj::resolve_repo_dir(&repo.root).ok())
+        .unwrap_or_else(|| repo.root.clone())
+}
+
+fn collect_bulk_fetch_targets(app: &App, indices: impl Iterator<Item = usize>) -> BulkFetchPlan {
+    let mut roots = Vec::new();
+    let mut seen_jj_repos = std::collections::HashSet::new();
+    let mut skipped_jj = 0usize;
+
+    for idx in indices {
+        let r = &app.repos[idx];
+        let has_remote = r
+            .refs
+            .as_ref()
+            .and_then(|refs| refs.remote_url.as_ref())
+            .is_some();
+        if !has_remote {
+            continue;
+        }
+        if is_jj_repo(&app.cfg, r) {
+            let repo_id = jj_repo_id_for(r);
+            if !seen_jj_repos.insert(repo_id) {
+                continue;
+            }
+            if app.cfg.jj.fetch_fleet {
+                roots.push(r.root.clone());
+            } else {
+                skipped_jj += 1;
+            }
+        } else {
+            roots.push(r.root.clone());
+        }
+    }
+
+    BulkFetchPlan { roots, skipped_jj }
+}
+
 /// Fetch one repo, then re-probe it so the behind count updates.
 fn fetch_selected(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
     let Some(repo) = app.current() else { return };
@@ -1442,32 +1657,42 @@ fn fetch_selected(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
     }
     let root = repo.root.clone();
     let slug = repo.slug();
+    let is_jj = is_jj_repo(&app.cfg, repo);
     app.notify(format!("Fetching {slug}"));
-    spawn_fetch(app, tx, vec![root]);
+    if is_jj {
+        spawn_fetch_jj_single(app, tx, root, slug);
+    } else {
+        spawn_fetch(app, tx, vec![root]);
+    }
 }
 
 /// Fetch everything currently on screen. Bounded by the configured concurrency,
 /// because this is the one operation here that touches the network.
 fn fetch_visible(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
-    let roots: Vec<PathBuf> = app
-        .visible
-        .iter()
-        .map(|i| &app.repos[*i])
-        .filter(|r| {
-            r.refs
-                .as_ref()
-                .and_then(|refs| refs.remote_url.as_ref())
-                .is_some()
-        })
-        .map(|r| r.root.clone())
-        .collect();
+    let plan = collect_bulk_fetch_targets(app, app.visible.iter().copied());
 
-    if roots.is_empty() {
-        app.notify("Nothing on screen has a remote");
+    if plan.roots.is_empty() {
+        if plan.skipped_jj > 0 {
+            app.notify(format!(
+                "Skipped {} jj repo{} (set [jj] fetch_fleet = true to include)",
+                plan.skipped_jj,
+                if plan.skipped_jj == 1 { "" } else { "s" }
+            ));
+        } else {
+            app.notify("Nothing on screen has a remote");
+        }
         return;
     }
-    app.notify(format!("Fetching {} repos", roots.len()));
-    spawn_fetch(app, tx, roots);
+    if plan.skipped_jj > 0 {
+        app.notify(format!(
+            "Fetching {} repos (skipped {} jj)",
+            plan.roots.len(),
+            plan.skipped_jj
+        ));
+    } else {
+        app.notify(format!("Fetching {} repos", plan.roots.len()));
+    }
+    spawn_fetch(app, tx, plan.roots);
 }
 
 /// Fetch every repo in the fleet, filters and scrolling irrelevant.
@@ -1478,57 +1703,166 @@ fn fetch_visible(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
 /// scrolled to, and haven't thought about is where an unnoticed upstream
 /// change sits. This is the one that checks those.
 fn fetch_fleet(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
-    let roots = fleet_roots(app);
-    if roots.is_empty() {
-        app.notify("Nothing in the fleet has a remote");
+    let plan = collect_bulk_fetch_targets(app, 0..app.repos.len());
+    if plan.roots.is_empty() {
+        if plan.skipped_jj > 0 {
+            app.notify(format!(
+                "Skipped {} jj repo{} (set [jj] fetch_fleet = true to include)",
+                plan.skipped_jj,
+                if plan.skipped_jj == 1 { "" } else { "s" }
+            ));
+        } else {
+            app.notify("Nothing in the fleet has a remote");
+        }
         return;
     }
-    app.notify(format!(
-        "Fetching all {} repos with a remote, rows update as they land",
-        roots.len()
-    ));
-    spawn_fetch(app, tx, roots);
+    if plan.skipped_jj > 0 {
+        app.notify(format!(
+            "Fetching {} repos (skipped {} jj; set [jj] fetch_fleet = true to include)",
+            plan.roots.len(),
+            plan.skipped_jj
+        ));
+    } else {
+        app.notify(format!(
+            "Fetching all {} repos with a remote, rows update as they land",
+            plan.roots.len()
+        ));
+    }
+    spawn_fetch(app, tx, plan.roots);
 }
 
 /// Every repo with a remote, `app.visible` deliberately not consulted.
+#[cfg(test)]
 fn fleet_roots(app: &App) -> Vec<PathBuf> {
-    app.repos
-        .iter()
-        .filter(|r| {
-            r.refs
-                .as_ref()
-                .and_then(|refs| refs.remote_url.as_ref())
-                .is_some()
-        })
-        .map(|r| r.root.clone())
-        .collect()
+    collect_bulk_fetch_targets(app, 0..app.repos.len()).roots
+}
+
+fn collect_jj_siblings(app: &App, root: &std::path::Path) -> Vec<RepoStatus> {
+    let target_repo_id = app
+        .by_root
+        .get(root)
+        .map(|&i| jj_repo_id_for(&app.repos[i]))
+        .or_else(|| crate::jj::resolve_repo_dir(root).ok());
+    if let Some(repo_id) = target_repo_id {
+        let siblings: Vec<RepoStatus> = app
+            .repos
+            .iter()
+            .filter(|r| {
+                r.refs
+                    .as_ref()
+                    .and_then(|refs| refs.jj.as_ref())
+                    .is_some_and(|j| j.repo_id == repo_id)
+            })
+            .cloned()
+            .collect();
+        if !siblings.is_empty() {
+            return siblings;
+        }
+    }
+    app.by_root
+        .get(root)
+        .map(|&i| vec![app.repos[i].clone()])
+        .unwrap_or_default()
+}
+
+async fn reprobe_jj_siblings(
+    cfg: &Arc<Config>,
+    tx: &mpsc::UnboundedSender<Input>,
+    representative: &std::path::Path,
+    siblings: Vec<RepoStatus>,
+    force_work: bool,
+) {
+    let shared = crate::jj::probe_shared_repo(representative, cfg)
+        .await
+        .map_err(|e| format!("{e:#}"));
+    let unlimited = tokio::sync::Semaphore::new(1);
+    for previous in siblings {
+        let mut status = RepoStatus::new(
+            previous.root.clone(),
+            previous.group.clone(),
+            previous.name.clone(),
+        );
+        status.vcs = crate::model::VcsKind::Jj;
+        status.hold = previous.hold.clone();
+        if probe::fill_refs_with_shared(&mut status, cfg, Some(&previous), Some(&shared)).await {
+            probe::fill_work(
+                &mut status,
+                cfg,
+                Some(&previous),
+                Tier::Full,
+                force_work,
+                &unlimited,
+            )
+            .await;
+            probe::fill_visibility(&mut status, cfg, Some(&previous), &unlimited).await;
+            let _ = tx.send(Input::Probe(probe::Event::Work(Box::new(status))));
+        } else {
+            probe::fill_visibility(&mut status, cfg, Some(&previous), &unlimited).await;
+            let _ = tx.send(Input::Probe(probe::Event::Refs(Box::new(status))));
+        }
+    }
+}
+
+fn spawn_fetch_jj_single(
+    app: &App,
+    tx: &mpsc::UnboundedSender<Input>,
+    root: PathBuf,
+    slug: String,
+) {
+    let cfg = app.cfg.clone();
+    let tx = tx.clone();
+    let siblings = collect_jj_siblings(app, &root);
+    let timeout = cfg.remote_timeout();
+    tokio::spawn(async move {
+        match crate::jj::fetch(&root, timeout).await {
+            Ok(summary) => {
+                let _ = tx.send(Input::Notify(summary.format_note(&slug)));
+                reprobe_jj_siblings(&cfg, &tx, &root, siblings, summary.working_copy_updated).await;
+            }
+            Err(err) => {
+                tracing::debug!(repo = %root.display(), error = %format!("{err:#}"), "jj fetch failed");
+                let _ = tx.send(Input::Notify(format!("Fetch failed for {slug}: {err:#}")));
+            }
+        }
+    });
 }
 
 fn spawn_fetch(app: &App, tx: &mpsc::UnboundedSender<Input>, roots: Vec<PathBuf>) {
     let cfg = app.cfg.clone();
     let tx = tx.clone();
-    // The current rows come along as the cache, so re-probing after a fetch
-    // updates the tracking counts without discarding working-tree numbers.
-    let known: HashMap<PathBuf, RepoStatus> = roots
-        .iter()
-        .filter_map(|root| {
-            app.by_root
-                .get(root)
-                .map(|&i| (root.clone(), app.repos[i].clone()))
-        })
-        .collect();
+
+    let mut git_targets: Vec<RepoStatus> = Vec::new();
+    let mut jj_targets: Vec<(PathBuf, Vec<RepoStatus>)> = Vec::new();
+    let mut seen_jj_repos = std::collections::HashSet::new();
+
+    for root in roots {
+        let Some(&i) = app.by_root.get(&root) else {
+            continue;
+        };
+        let repo = &app.repos[i];
+        if is_jj_repo(&cfg, repo) {
+            let repo_id = jj_repo_id_for(repo);
+            if seen_jj_repos.insert(repo_id) {
+                let siblings = collect_jj_siblings(app, &root);
+                jj_targets.push((root, siblings));
+            }
+        } else {
+            git_targets.push(repo.clone());
+        }
+    }
 
     tokio::spawn(async move {
         let timeout = cfg.remote_timeout();
         let limit = Arc::new(tokio::sync::Semaphore::new(cfg.remote.concurrency.max(1)));
         let mut set = tokio::task::JoinSet::new();
 
-        for (root, previous) in known {
+        for previous in git_targets {
             let cfg = cfg.clone();
             let tx = tx.clone();
             let limit = limit.clone();
             set.spawn(async move {
                 let _permit = limit.acquire().await;
+                let root = previous.root.clone();
                 if let Err(err) = git::fetch(&root, timeout).await {
                     tracing::debug!(repo = %root.display(), error = %format!("{err:#}"), "fetch failed");
                 }
@@ -1536,11 +1870,32 @@ fn spawn_fetch(app: &App, tx: &mpsc::UnboundedSender<Input>, roots: Vec<PathBuf>
                     root: root.clone(),
                     group: previous.group.clone(),
                     name: previous.name.clone(),
+                    vcs: previous.vcs,
                 };
-                let status = probe::probe_one(&d, &cfg, Some(&previous), Tier::Refs, false).await;
+                let mut status =
+                    probe::probe_one(&d, &cfg, Some(&previous), Tier::Refs, false).await;
+                status.hold = previous.hold;
                 let _ = tx.send(Input::Probe(probe::Event::Refs(Box::new(status))));
             });
         }
+
+        for (root, siblings) in jj_targets {
+            let cfg = cfg.clone();
+            let tx = tx.clone();
+            let limit = limit.clone();
+            set.spawn(async move {
+                let _permit = limit.acquire().await;
+                let force_work = match crate::jj::fetch(&root, timeout).await {
+                    Ok(summary) => summary.working_copy_updated,
+                    Err(err) => {
+                        tracing::debug!(repo = %root.display(), error = %format!("{err:#}"), "jj fetch failed");
+                        false
+                    }
+                };
+                reprobe_jj_siblings(&cfg, &tx, &root, siblings, force_work).await;
+            });
+        }
+
         while set.join_next().await.is_some() {}
     });
 }
@@ -1571,7 +1926,7 @@ fn hold_action(repo: &RepoStatus, now: i64) -> HoldAction {
             repo.slug()
         ));
     }
-    let Some(sha) = repo.head_sha() else {
+    let Some(sha) = repo.hold_pin_sha() else {
         return HoldAction::Refuse(format!("{} hasn't been probed yet", repo.slug()));
     };
     HoldAction::Place(Box::new(hold::Hold {
@@ -1711,12 +2066,35 @@ fn open_editor(app: &mut App) {
     spawn_command(app, &template, &path, "editor");
 }
 
+fn resolve_client_command<'a>(
+    cfg: &'a Config,
+    repo: &RepoStatus,
+) -> Result<(&'a [String], &'static str), &'static str> {
+    if repo.vcs.is_jj() {
+        if let Some(cmd) = cfg.ui.jj_client_command.as_deref() {
+            return Ok((cmd, "jj client"));
+        }
+        if repo.is_colocated_jj() {
+            return Ok((cfg.ui.git_client_command.as_slice(), "git client"));
+        }
+        return Err("No jj client configured for non-colocated repos (set [ui] jj_client_command)");
+    }
+    Ok((cfg.ui.git_client_command.as_slice(), "git client"))
+}
+
 fn open_git_client(app: &mut App) {
-    let Some(path) = handoff_repo(app).map(|r| r.root.clone()) else {
+    let Some(repo) = handoff_repo(app) else {
         return;
     };
-    let template = app.cfg.ui.git_client_command.clone();
-    spawn_command(app, &template, &path, "git client");
+    let (template, what) = match resolve_client_command(&app.cfg, repo) {
+        Ok((cmd, label)) => (cmd.to_vec(), label),
+        Err(msg) => {
+            app.notify(msg);
+            return;
+        }
+    };
+    let path = repo.root.clone();
+    spawn_command(app, &template, &path, what);
 }
 
 fn open_terminal(app: &mut App) {
@@ -2094,6 +2472,7 @@ mod tests {
                 is_bare: false,
                 is_shallow: false,
                 worktree_of: None,
+                jj: None,
             };
             // The last one has no remote, so there's nothing to fetch from.
             if i == 2 {
@@ -2145,6 +2524,7 @@ mod tests {
             is_bare: false,
             is_shallow: false,
             worktree_of: None,
+            jj: None,
         });
         repo
     }
@@ -2384,6 +2764,322 @@ mod tests {
             );
         }
         assert!(!app.cfg.visibility.enabled);
+    }
+
+    #[tokio::test]
+    async fn stage_1_guardrails_skip_jj_fetch_and_non_colocated_git_client() {
+        let mut app = app_with(2);
+        app.repos[0].vcs = crate::model::VcsKind::Jj;
+        app.repos[0].refs = Some(crate::model::RefsInfo {
+            head: crate::model::Head::Jj {
+                change_id: "abcdefgh".into(),
+                bookmarks: Vec::new(),
+            },
+            branches: Vec::new(),
+            last_commit: None,
+            stashes: 0,
+            operation: None,
+            newest_tag: None,
+            described_tag: None,
+            commits_since_tag: None,
+            since_tag_subjects: Vec::new(),
+            tags_orphaned: false,
+            index_mtime: None,
+            fetched_at: None,
+            remote_url: Some("git@github.com:owner/jj.git".into()),
+            changelog: None,
+            is_bare: false,
+            is_shallow: false,
+            worktree_of: None,
+            jj: Some(crate::model::JjInfo {
+                hold_pin: None,
+                unpushed: 0,
+                behind: None,
+                attention: crate::model::JjAttention::default(),
+                is_colocated: false,
+                repo_id: PathBuf::from("/p/g/r0/.jj/repo"),
+            }),
+        });
+        app.repos[1].refs = Some(crate::model::RefsInfo {
+            head: crate::model::Head::Branch("main".into()),
+            branches: Vec::new(),
+            last_commit: None,
+            stashes: 0,
+            operation: None,
+            newest_tag: None,
+            described_tag: None,
+            commits_since_tag: None,
+            since_tag_subjects: Vec::new(),
+            tags_orphaned: false,
+            index_mtime: None,
+            fetched_at: None,
+            remote_url: Some("git@github.com:owner/git.git".into()),
+            changelog: None,
+            is_bare: false,
+            is_shallow: false,
+            worktree_of: None,
+            jj: None,
+        });
+
+        // Bulk fetch skips jj repos by default when fetch_fleet = false.
+        let plan = collect_bulk_fetch_targets(&app, 0..app.repos.len());
+        assert_eq!(plan.roots, vec![PathBuf::from("/p/g/r1")]);
+        assert_eq!(plan.skipped_jj, 1);
+
+        // Single-repo `f` on jj repo starts fetching instead of refusing.
+        let (tx, _rx) = mpsc::unbounded_channel();
+        app.selected = 0;
+        fetch_selected(&mut app, &tx);
+        assert!(
+            app.active_message()
+                .unwrap_or_default()
+                .contains("Fetching g/r0"),
+            "{:?}",
+            app.active_message()
+        );
+
+        // Opting in via fetch_fleet includes jj repos and deduplicates siblings.
+        let mut ws2 = app.repos[0].clone();
+        ws2.root = PathBuf::from("/p/g/r0-ws2");
+        ws2.name = "r0-ws2".into();
+        let mut opt_in_cfg = (*app.cfg).clone();
+        opt_in_cfg.jj.fetch_fleet = true;
+        app.cfg = Arc::new(opt_in_cfg);
+        app.repos.push(ws2);
+        app.reindex();
+        let opt_in = collect_bulk_fetch_targets(&app, 0..app.repos.len());
+        assert_eq!(
+            opt_in.roots,
+            vec![PathBuf::from("/p/g/r0"), PathBuf::from("/p/g/r1")]
+        );
+        assert_eq!(opt_in.skipped_jj, 0);
+
+        // `t` on non-colocated jj repo refuses cleanly when jj_client_command is unset.
+        open_git_client(&mut app);
+        assert!(
+            app.active_message()
+                .unwrap_or_default()
+                .contains("jj_client_command"),
+            "{:?}",
+            app.active_message()
+        );
+
+        // `space` history view now opens on jj repos (Stage 3).
+        history::open(&mut app, &tx);
+        assert!(app.history.is_some());
+        assert!(matches!(app.mode, Mode::History));
+        history::close(&mut app);
+    }
+
+    #[tokio::test]
+    async fn reprobe_paths_on_colocated_origin_keeps_non_colocated_jj_sibling() {
+        let dir = tempfile::tempdir().unwrap();
+        let co = dir.path().join("g").join("co");
+        let jj_ws = dir.path().join("g").join("co-jj");
+        std::fs::create_dir_all(&co).unwrap();
+        std::fs::create_dir_all(&jj_ws).unwrap();
+
+        let status = |cwd: &std::path::Path, args: &[&str]| {
+            std::process::Command::new("git")
+                .current_dir(cwd)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "t")
+                .env("GIT_AUTHOR_EMAIL", "t@e")
+                .env("GIT_COMMITTER_NAME", "t")
+                .env("GIT_COMMITTER_EMAIL", "t@e")
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(status(&co, &["init", "-q", "-b", "main"]));
+        assert!(status(&co, &["commit", "-qm", "init", "--allow-empty"]));
+
+        let co_c = co.canonicalize().unwrap();
+        let jj_ws_c = jj_ws.canonicalize().unwrap();
+
+        let mut cfg = Config::default();
+        cfg.jj.enabled = true;
+        cfg.roots = vec![dir.path().to_string_lossy().to_string()];
+        let mut app = App::new(Arc::new(cfg));
+
+        let mut origin_row = RepoStatus::new(co_c.clone(), "g".into(), "co".into());
+        origin_row.vcs = crate::model::VcsKind::Jj;
+        let mut sibling_row = RepoStatus::new(jj_ws_c.clone(), "g".into(), "co-jj".into());
+        sibling_row.vcs = crate::model::VcsKind::Jj;
+        sibling_row.refs = Some(crate::model::RefsInfo {
+            head: crate::model::Head::Jj {
+                change_id: "abcdefgh".into(),
+                bookmarks: Vec::new(),
+            },
+            branches: Vec::new(),
+            last_commit: None,
+            stashes: 0,
+            operation: None,
+            newest_tag: None,
+            described_tag: None,
+            commits_since_tag: None,
+            since_tag_subjects: Vec::new(),
+            tags_orphaned: false,
+            index_mtime: None,
+            fetched_at: None,
+            remote_url: None,
+            changelog: None,
+            is_bare: false,
+            is_shallow: false,
+            worktree_of: Some(co_c.clone()),
+            jj: Some(crate::model::JjInfo {
+                hold_pin: None,
+                unpushed: 0,
+                behind: Some(0),
+                attention: crate::model::JjAttention::default(),
+                is_colocated: false,
+                repo_id: co_c.join(".jj/repo"),
+            }),
+        });
+        app.repos = vec![origin_row, sibling_row];
+        app.reindex();
+
+        let (tx, _rx) = mpsc::unbounded_channel();
+        reprobe_paths(&mut app, vec![co_c], &tx);
+        assert!(
+            app.repos.iter().any(|r| r.root == jj_ws_c),
+            "git worktree reconciliation must never drop jj siblings"
+        );
+    }
+
+    #[tokio::test]
+    async fn reprobe_jj_siblings_preserves_cached_visibility() {
+        use crate::model::{Visibility, VisibilityInfo, VisibilityStatus};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_root = dir.path().join("g").join("missing-jj");
+        let mut cfg = Config::default();
+        cfg.jj.enabled = true;
+        cfg.visibility.enabled = true;
+        let cfg = Arc::new(cfg);
+
+        let mut prev = RepoStatus::new(repo_root.clone(), "g".into(), "missing-jj".into());
+        prev.vcs = crate::model::VcsKind::Jj;
+        prev.visibility = Some(VisibilityInfo {
+            status: VisibilityStatus::Known(Visibility::Private),
+            checked_at: git::now_unix(),
+        });
+        prev.refs = Some(crate::model::RefsInfo {
+            head: crate::model::Head::Jj {
+                change_id: "abcdefgh".into(),
+                bookmarks: Vec::new(),
+            },
+            branches: Vec::new(),
+            last_commit: None,
+            stashes: 0,
+            operation: None,
+            newest_tag: None,
+            described_tag: None,
+            commits_since_tag: None,
+            since_tag_subjects: Vec::new(),
+            tags_orphaned: false,
+            index_mtime: None,
+            fetched_at: None,
+            remote_url: Some("git@github.com:o/missing-jj.git".into()),
+            changelog: None,
+            is_bare: false,
+            is_shallow: false,
+            worktree_of: None,
+            jj: Some(crate::model::JjInfo {
+                hold_pin: None,
+                unpushed: 0,
+                behind: Some(0),
+                attention: crate::model::JjAttention::default(),
+                is_colocated: false,
+                repo_id: repo_root.join(".jj/repo"),
+            }),
+        });
+
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        reprobe_jj_siblings(&cfg, &tx, &repo_root, vec![prev], false).await;
+        let Input::Probe(probe::Event::Refs(updated) | probe::Event::Work(updated)) =
+            rx.recv().await.unwrap()
+        else {
+            panic!("expected probe event");
+        };
+        assert_eq!(
+            updated.visibility.as_ref().map(|v| &v.status),
+            Some(&VisibilityStatus::Known(Visibility::Private))
+        );
+    }
+
+    #[test]
+    fn resolve_client_command_covers_git_and_jj_combinations() {
+        let mut cfg = Config::default();
+        let mut git_repo = RepoStatus::new(PathBuf::from("/p/g/git"), "g".into(), "git".into());
+        git_repo.vcs = crate::model::VcsKind::Git;
+
+        let make_jj = |is_colocated: bool| {
+            let mut r = RepoStatus::new(PathBuf::from("/p/g/jj"), "g".into(), "jj".into());
+            r.vcs = crate::model::VcsKind::Jj;
+            r.refs = Some(crate::model::RefsInfo {
+                head: crate::model::Head::Jj {
+                    change_id: "abcdefgh".into(),
+                    bookmarks: Vec::new(),
+                },
+                branches: Vec::new(),
+                last_commit: None,
+                stashes: 0,
+                operation: None,
+                newest_tag: None,
+                described_tag: None,
+                commits_since_tag: None,
+                since_tag_subjects: Vec::new(),
+                tags_orphaned: false,
+                index_mtime: None,
+                fetched_at: None,
+                remote_url: None,
+                changelog: None,
+                is_bare: false,
+                is_shallow: false,
+                worktree_of: None,
+                jj: Some(crate::model::JjInfo {
+                    hold_pin: None,
+                    unpushed: 0,
+                    behind: None,
+                    attention: crate::model::JjAttention::default(),
+                    is_colocated,
+                    repo_id: PathBuf::from("/p/g/jj/.jj/repo"),
+                }),
+            });
+            r
+        };
+        let co_jj = make_jj(true);
+        let nc_jj = make_jj(false);
+
+        // Unset jj_client_command: git and colocated jj use git_client_command; non-colocated errors.
+        assert_eq!(
+            resolve_client_command(&cfg, &git_repo).unwrap().1,
+            "git client"
+        );
+        assert_eq!(
+            resolve_client_command(&cfg, &co_jj).unwrap().1,
+            "git client"
+        );
+        assert!(resolve_client_command(&cfg, &nc_jj)
+            .unwrap_err()
+            .contains("jj_client_command"));
+
+        // With jj_client_command set: both colocated and non-colocated jj use jj_client_command.
+        cfg.ui.jj_client_command = Some(vec!["jjui".into(), "{path}".into()]);
+        assert_eq!(
+            resolve_client_command(&cfg, &git_repo).unwrap().1,
+            "git client"
+        );
+        assert_eq!(
+            resolve_client_command(&cfg, &co_jj).unwrap(),
+            (cfg.ui.jj_client_command.as_deref().unwrap(), "jj client")
+        );
+        assert_eq!(
+            resolve_client_command(&cfg, &nc_jj).unwrap(),
+            (cfg.ui.jj_client_command.as_deref().unwrap(), "jj client")
+        );
     }
 
     #[test]

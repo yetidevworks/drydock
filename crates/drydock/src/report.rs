@@ -255,12 +255,31 @@ pub fn detail(repo: &RepoStatus, now: i64) -> String {
     ));
 
     if let Some(refs) = &repo.refs {
+        if let Some(jj) = &refs.jj {
+            out.push_str(&format!(
+                "  vcs          jj ({})\n",
+                if jj.is_colocated {
+                    "colocated"
+                } else {
+                    "non-colocated"
+                }
+            ));
+        }
         out.push_str(&format!("  head         {}\n", refs.head.label()));
         if let Some(url) = &refs.remote_url {
             out.push_str(&format!("  remote       {url}\n"));
             match refs.fetched_at {
+                Some(at) if refs.jj.is_some() => {
+                    out.push_str(&format!(
+                        "  fetched      {} ago (lower bound)\n",
+                        fmt::age(at, now)
+                    ));
+                }
                 Some(at) => {
                     out.push_str(&format!("  fetched      {} ago\n", fmt::age(at, now)));
+                }
+                None if refs.jj.is_some() => {
+                    out.push_str("  fetched      unknown (lower bound; no fetch recorded yet)\n")
                 }
                 None => {
                     out.push_str("  fetched      never — the behind count has never been checked\n")
@@ -268,6 +287,51 @@ pub fn detail(repo: &RepoStatus, now: i64) -> String {
             }
         } else {
             out.push_str("  remote       (none)\n");
+        }
+        if let Some(jj) = &refs.jj {
+            if jj.behind.is_none() {
+                out.push_str("  behind       ? (behind target not identifiable)\n");
+            }
+            if jj.attention.has_any() {
+                let mut parts = Vec::new();
+                if jj.attention.conflicted_commits > 0 {
+                    parts.push(format!(
+                        "{} conflicted commit{}",
+                        jj.attention.conflicted_commits,
+                        if jj.attention.conflicted_commits == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ));
+                }
+                if jj.attention.divergent_changes > 0 {
+                    parts.push(format!(
+                        "{} divergent change{}",
+                        jj.attention.divergent_changes,
+                        if jj.attention.divergent_changes == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ));
+                }
+                if jj.attention.conflicted_bookmarks > 0 {
+                    parts.push(format!(
+                        "{} conflicted bookmark{}",
+                        jj.attention.conflicted_bookmarks,
+                        if jj.attention.conflicted_bookmarks == 1 {
+                            ""
+                        } else {
+                            "s"
+                        }
+                    ));
+                }
+                if jj.attention.stale_working_copy {
+                    parts.push("stale working copy (run `jj workspace update-stale`)".into());
+                }
+                out.push_str(&format!("  attention    {}\n", parts.join(", ")));
+            }
         }
         if refs.stashes > 0 {
             out.push_str(&format!("  stashes      {}\n", refs.stashes));
@@ -281,8 +345,13 @@ pub fn detail(repo: &RepoStatus, now: i64) -> String {
 
         match (&refs.described_tag, refs.commits_since_tag) {
             (Some(tag), Some(count)) => {
+                let date_note = if refs.jj.is_some() {
+                    ", commit date"
+                } else {
+                    ""
+                };
                 out.push_str(&format!(
-                    "  last tag     {} ({} ago), {count} commit{} since\n",
+                    "  last tag     {} ({} ago{date_note}), {count} commit{} since\n",
                     tag.name,
                     fmt::age(tag.at, now),
                     if count == 1 { "" } else { "s" }
@@ -428,6 +497,18 @@ pub struct HoldView<'a> {
     pub active: bool,
 }
 
+/// Optional jj-specific summary emitted in `--json` only for jj repos.
+#[derive(Serialize)]
+pub struct JjView {
+    pub is_colocated: bool,
+    pub unpushed: u32,
+    pub behind: Option<u32>,
+    pub conflicted_commits: u32,
+    pub divergent_changes: u32,
+    pub conflicted_bookmarks: u32,
+    pub stale_working_copy: bool,
+}
+
 /// A flattened view for scripting. Derived values are computed here rather than
 /// left for the consumer to work out.
 #[derive(Serialize)]
@@ -439,6 +520,10 @@ pub struct RepoView<'a> {
     /// For a linked worktree, the checkout it was added from: the main
     /// working tree, or the bare repo when there isn't one.
     pub worktree_of: Option<&'a std::path::Path>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vcs: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub jj: Option<JjView>,
     pub state: &'a str,
     /// `"held"` for a repo under a hold that still covers HEAD — see `hold`.
     /// A hold is opt-in and placed by hand, so nothing reads as held unless
@@ -519,6 +604,8 @@ pub fn view<'a>(repo: &'a RepoStatus, now: i64) -> RepoView<'a> {
         (f.dirty, "dirty"),
         (f.unpushed, "unpushed"),
         (f.conflicted, "conflicted"),
+        (f.divergent, "divergent"),
+        (f.stale, "stale-wc"),
         (f.in_progress, "in-progress"),
         (f.detached, "detached"),
         (f.no_remote, "no-remote"),
@@ -534,12 +621,25 @@ pub fn view<'a>(repo: &'a RepoStatus, now: i64) -> RepoView<'a> {
         flags.push("clean");
     }
 
+    let vcs = repo.vcs.is_jj().then_some("jj");
+    let jj = refs.and_then(|r| r.jj.as_ref()).map(|j| JjView {
+        is_colocated: j.is_colocated,
+        unpushed: j.unpushed,
+        behind: j.behind,
+        conflicted_commits: j.attention.conflicted_commits,
+        divergent_changes: j.attention.divergent_changes,
+        conflicted_bookmarks: j.attention.conflicted_bookmarks,
+        stale_working_copy: j.attention.stale_working_copy,
+    });
+
     RepoView {
         path: &repo.root,
         group: &repo.group,
         name: &repo.name,
         slug: repo.slug(),
         worktree_of: repo.worktree_of(),
+        vcs,
+        jj,
         state: repo.state_label(),
         release_state: repo.release_state().key(),
         release_state_raw: repo.release_state_raw().key(),
@@ -670,6 +770,7 @@ mod tests {
             is_bare: false,
             is_shallow: false,
             worktree_of: None,
+            jj: None,
         });
 
         let v = view(&repo, 1_000);
@@ -709,6 +810,7 @@ mod tests {
             is_bare: false,
             is_shallow: false,
             worktree_of: None,
+            jj: None,
         });
         repo.hold = Some(crate::hold::Hold {
             // What `branch()` puts on the fixture's only branch.
@@ -731,6 +833,134 @@ mod tests {
         assert!(summary.contains("0 need release"), "{summary}");
         assert!(summary.contains("0 need attention"), "{summary}");
         assert!(summary.contains("1 held"), "{summary}");
+    }
+
+    #[test]
+    fn git_json_and_cache_omit_jj_fields_and_load_legacy_entries() {
+        let mut repo = RepoStatus::new("/tmp/x".into(), "g".into(), "r".into());
+        repo.refs = Some(crate::model::RefsInfo {
+            head: crate::model::Head::Branch("main".into()),
+            branches: vec![branch("main", 0, 0)],
+            last_commit: None,
+            stashes: 0,
+            operation: None,
+            newest_tag: None,
+            described_tag: None,
+            commits_since_tag: Some(0),
+            since_tag_subjects: Vec::new(),
+            tags_orphaned: false,
+            index_mtime: None,
+            fetched_at: Some(1_000),
+            remote_url: None,
+            changelog: None,
+            is_bare: false,
+            is_shallow: false,
+            worktree_of: None,
+            jj: None,
+        });
+        repo.work_key = Some(crate::model::WorkKey {
+            head_sha: Some("abc1234".into()),
+            index_mtime: Some(10),
+            index_size: Some(20),
+            info_exclude_mtime: None,
+            global_excludes_mtime: None,
+            jj: None,
+        });
+
+        let cached_json = serde_json::to_string(&repo).unwrap();
+        assert!(!cached_json.contains("\"vcs\""), "{cached_json}");
+        assert!(!cached_json.contains("\"jj\""), "{cached_json}");
+
+        let round_trip: RepoStatus = serde_json::from_str(&cached_json).unwrap();
+        assert_eq!(round_trip.vcs, crate::model::VcsKind::Git);
+        assert!(round_trip.refs.as_ref().unwrap().jj.is_none());
+        assert!(round_trip.work_key.as_ref().unwrap().jj.is_none());
+
+        let detail = detail_json(&repo, 1_000).unwrap();
+        assert!(!detail.contains("\"vcs\""), "{detail}");
+        assert!(!detail.contains("\"jj\""), "{detail}");
+    }
+
+    #[test]
+    fn detached_git_head_activity_keeps_branch_max_timestamp() {
+        let mut repo = RepoStatus::new("/tmp/x".into(), "g".into(), "r".into());
+        repo.refs = Some(crate::model::RefsInfo {
+            head: crate::model::Head::Detached {
+                sha: "deadbee".into(),
+            },
+            branches: vec![branch("main", 0, 0)], // committed_at = 1_000
+            last_commit: Some(crate::model::CommitInfo {
+                sha: "deadbee".into(),
+                at: 9_999,
+                subject: "detached".into(),
+                author: "a".into(),
+            }),
+            stashes: 0,
+            operation: None,
+            newest_tag: None,
+            described_tag: None,
+            commits_since_tag: Some(0),
+            since_tag_subjects: Vec::new(),
+            tags_orphaned: false,
+            index_mtime: None,
+            fetched_at: Some(1_000),
+            remote_url: None,
+            changelog: None,
+            is_bare: false,
+            is_shallow: false,
+            worktree_of: None,
+            jj: None,
+        });
+        assert_eq!(repo.activity_at(), 1_000);
+        assert_eq!(view(&repo, 2_000).activity_at, 1_000);
+    }
+
+    #[test]
+    fn detail_marks_fetched_as_lower_bound_only_for_jj() {
+        let mut git_repo = RepoStatus::new("/tmp/git".into(), "g".into(), "git".into());
+        git_repo.refs = Some(crate::model::RefsInfo {
+            head: crate::model::Head::Branch("main".into()),
+            branches: vec![branch("main", 0, 0)],
+            last_commit: None,
+            stashes: 0,
+            operation: None,
+            newest_tag: None,
+            described_tag: None,
+            commits_since_tag: Some(0),
+            since_tag_subjects: Vec::new(),
+            tags_orphaned: false,
+            index_mtime: None,
+            fetched_at: Some(1_000),
+            remote_url: Some("git@github.com:o/git.git".into()),
+            changelog: None,
+            is_bare: false,
+            is_shallow: false,
+            worktree_of: None,
+            jj: None,
+        });
+        let git_detail = detail(&git_repo, 2_000);
+        assert!(!git_detail.contains("lower bound"), "{git_detail}");
+
+        let mut jj_repo = git_repo.clone();
+        jj_repo.vcs = crate::model::VcsKind::Jj;
+        let refs = jj_repo.refs.as_mut().unwrap();
+        refs.jj = Some(crate::model::JjInfo {
+            hold_pin: None,
+            unpushed: 0,
+            behind: Some(0),
+            attention: crate::model::JjAttention::default(),
+            is_colocated: false,
+            repo_id: "/tmp/jj/.jj/repo".into(),
+        });
+        let jj_detail = detail(&jj_repo, 2_000);
+        assert!(jj_detail.contains("lower bound"), "{jj_detail}");
+
+        jj_repo.refs.as_mut().unwrap().fetched_at = None;
+        let jj_unknown = detail(&jj_repo, 2_000);
+        assert!(
+            jj_unknown.contains("unknown (lower bound; no fetch recorded yet)"),
+            "{jj_unknown}"
+        );
     }
 
     fn branch(name: &str, ahead: u32, behind: u32) -> crate::model::BranchInfo {

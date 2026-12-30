@@ -102,6 +102,7 @@ where
     }
 
     let prune: HashSet<String> = cfg.prune_names().into_iter().collect();
+    let jj_enabled = cfg.jj.enabled;
     std::thread::spawn(move || {
         while let Ok(result) = rx.recv() {
             let events = match result {
@@ -117,10 +118,10 @@ where
             let mut changed: HashSet<PathBuf> = HashSet::new();
             for event in events {
                 for path in &event.paths {
-                    if !is_interesting(path, &prune) {
+                    if !is_interesting(path, &prune, jj_enabled) {
                         continue;
                     }
-                    if let Some(repo) = owning_repo(path, &roots) {
+                    if let Some(repo) = owning_repo(path, &roots, jj_enabled) {
                         changed.insert(repo);
                     }
                 }
@@ -137,18 +138,28 @@ where
 }
 
 /// Decide whether a changed path could possibly affect what's on screen.
-fn is_interesting(path: &Path, prune: &HashSet<String>) -> bool {
-    let mut inside_git = false;
-    let mut below_git: Vec<String> = Vec::new();
+fn is_interesting(path: &Path, prune: &HashSet<String>, jj_enabled: bool) -> bool {
+    enum Inside {
+        None,
+        Git,
+        Jj,
+    }
+
+    let mut inside = Inside::None;
+    let mut below: Vec<String> = Vec::new();
 
     for component in path.components() {
         let name = component.as_os_str().to_string_lossy();
-        if inside_git {
-            below_git.push(name.to_string());
+        if !matches!(inside, Inside::None) {
+            below.push(name.to_string());
             continue;
         }
         if name == ".git" {
-            inside_git = true;
+            inside = Inside::Git;
+            continue;
+        }
+        if jj_enabled && name == ".jj" {
+            inside = Inside::Jj;
             continue;
         }
         if prune.contains(name.as_ref()) {
@@ -156,39 +167,71 @@ fn is_interesting(path: &Path, prune: &HashSet<String>) -> bool {
         }
     }
 
-    if !inside_git {
+    match inside {
         // An ordinary working-tree file.
-        return true;
-    }
-    let of_interest = |child: &str| GIT_PATHS_OF_INTEREST.contains(&child);
-    match below_git.as_slice() {
-        // A write directly to `.git` itself.
-        [] => true,
-        // A linked worktree keeps its HEAD and index in `worktrees/<name>`,
-        // so the same handful of paths count there. The entry itself coming
-        // or going is a worktree being added or removed, which counts too.
-        [worktrees, rest @ ..] if worktrees == "worktrees" => match rest {
-            [] | [_] => true,
-            [_, child, ..] => of_interest(child) || child == "gitdir",
-        },
-        // Only the paths that reflect repo state.
-        [child, ..] => of_interest(child),
+        Inside::None => true,
+        Inside::Jj => {
+            let below_refs: Vec<&str> = below.iter().map(String::as_str).collect();
+            match below_refs.as_slice() {
+                [] | ["repo"] | ["repo", "op_heads"] | ["repo", "op_heads", "heads"] => true,
+                ["repo", "op_heads", "heads", file] => crate::jj::is_op_head_filename(file),
+                ["working_copy", "checkout"] => true,
+                _ => false,
+            }
+        }
+        Inside::Git => {
+            if jj_enabled {
+                let below_refs: Vec<&str> = below.iter().map(String::as_str).collect();
+                if matches!(
+                    below_refs.as_slice(),
+                    ["refs", "jj", ..] | ["logs", "refs", "jj", ..]
+                ) {
+                    return false;
+                }
+            }
+            let of_interest = |child: &str| GIT_PATHS_OF_INTEREST.contains(&child);
+            match below.as_slice() {
+                // A write directly to `.git` itself.
+                [] => true,
+                // A linked worktree keeps its HEAD and index in `worktrees/<name>`,
+                // so the same handful of paths count there. The entry itself coming
+                // or going is a worktree being added or removed, which counts too.
+                [worktrees, rest @ ..] if worktrees == "worktrees" => match rest {
+                    [] | [_] => true,
+                    [_, child, ..] => of_interest(child) || child == "gitdir",
+                },
+                // Only the paths that reflect repo state.
+                [child, ..] => of_interest(child),
+            }
+        }
     }
 }
 
 /// Walk up from a changed path to the checkout that contains it.
 ///
-/// Done by looking for `.git` rather than by matching against a list of known
-/// repos, so it stays correct as repos are cloned and removed without anything
-/// needing to tell the watcher.
-fn owning_repo(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
+/// Done by looking for `.git` (and `.jj` when `jj_enabled`) rather than by
+/// matching against a list of known repos, so it stays correct as repos are
+/// cloned and removed without anything needing to tell the watcher.
+fn owning_repo(path: &Path, roots: &[PathBuf], jj_enabled: bool) -> Option<PathBuf> {
     let under_a_root = |p: &Path| roots.iter().any(|r| p.starts_with(r));
     if !under_a_root(path) {
         return None;
     }
 
-    // Cut at a `.git` segment when there is one, so `.git/refs/heads/x`
-    // resolves with no filesystem probing at all.
+    // Cut at a `.jj` or `.git` segment when there is one, so metadata paths
+    // resolve with no filesystem probing at all.
+    if jj_enabled {
+        if let Some(pos) = path
+            .components()
+            .position(|c| c.as_os_str() == std::ffi::OsStr::new(".jj"))
+        {
+            let trimmed: PathBuf = path.components().take(pos).collect();
+            if trimmed.as_os_str().is_empty() {
+                return None;
+            }
+            return Some(trimmed);
+        }
+    }
     if let Some(pos) = path
         .components()
         .position(|c| c.as_os_str() == std::ffi::OsStr::new(".git"))
@@ -202,7 +245,7 @@ fn owning_repo(path: &Path, roots: &[PathBuf]) -> Option<PathBuf> {
 
     let mut current = path;
     loop {
-        if current.join(".git").exists() {
+        if (jj_enabled && current.join(".jj").exists()) || current.join(".git").exists() {
             return Some(current.to_path_buf());
         }
         current = current.parent()?;
@@ -252,15 +295,18 @@ mod tests {
         let prune = prune_set();
         assert!(!is_interesting(
             Path::new("/p/yetidevworks/drydock/target/debug/build.rs"),
-            &prune
+            &prune,
+            false
         ));
         assert!(!is_interesting(
             Path::new("/p/site/node_modules/react/index.js"),
-            &prune
+            &prune,
+            false
         ));
         assert!(!is_interesting(
             Path::new("/p/plugin/vendor/pkg/src/A.php"),
-            &prune
+            &prune,
+            false
         ));
     }
 
@@ -270,26 +316,39 @@ mod tests {
         // Object writes happen constantly and tell us nothing on their own.
         assert!(!is_interesting(
             Path::new("/p/grav/grav/.git/objects/ab/cdef"),
-            &prune
+            &prune,
+            false
         ));
         assert!(!is_interesting(
             Path::new("/p/grav/grav/.git/COMMIT_EDITMSG"),
-            &prune
+            &prune,
+            false
         ));
         // These do reflect state.
-        assert!(is_interesting(Path::new("/p/grav/grav/.git/HEAD"), &prune));
-        assert!(is_interesting(Path::new("/p/grav/grav/.git/index"), &prune));
+        assert!(is_interesting(
+            Path::new("/p/grav/grav/.git/HEAD"),
+            &prune,
+            false
+        ));
+        assert!(is_interesting(
+            Path::new("/p/grav/grav/.git/index"),
+            &prune,
+            false
+        ));
         assert!(is_interesting(
             Path::new("/p/grav/grav/.git/refs/heads/develop"),
-            &prune
+            &prune,
+            false
         ));
         assert!(is_interesting(
             Path::new("/p/grav/grav/.git/MERGE_HEAD"),
-            &prune
+            &prune,
+            false
         ));
         assert!(is_interesting(
             Path::new("/p/grav/grav/.git/info/exclude"),
-            &prune
+            &prune,
+            false
         ));
     }
 
@@ -306,11 +365,12 @@ mod tests {
             "/p/g/repo/.git/worktrees/feat/index",
             "/p/g/repo/.git/worktrees/feat/gitdir",
         ] {
-            assert!(is_interesting(Path::new(path), &prune), "{path}");
+            assert!(is_interesting(Path::new(path), &prune, false), "{path}");
         }
         assert!(!is_interesting(
             Path::new("/p/g/repo/.git/worktrees/feat/COMMIT_EDITMSG"),
-            &prune
+            &prune,
+            false
         ));
     }
 
@@ -340,10 +400,10 @@ mod tests {
 
         let roots = vec![root.clone()];
         let head = main.join(".git/worktrees/feat/HEAD");
-        assert_eq!(owning_repo(&head, &roots), Some(root.join("feat")));
+        assert_eq!(owning_repo(&head, &roots, false), Some(root.join("feat")));
 
         git(&["worktree", "remove", "../feat"]);
-        assert_eq!(owning_repo(&head, &roots), Some(main));
+        assert_eq!(owning_repo(&head, &roots, false), Some(main));
     }
 
     #[test]
@@ -351,7 +411,8 @@ mod tests {
         let prune = prune_set();
         assert!(is_interesting(
             Path::new("/p/grav/grav/system/src/Grav.php"),
-            &prune
+            &prune,
+            false
         ));
     }
 
@@ -430,9 +491,74 @@ mod tests {
     fn git_paths_resolve_without_touching_disk() {
         let roots = vec![PathBuf::from("/p")];
         assert_eq!(
-            owning_repo(Path::new("/p/grav/grav/.git/refs/heads/develop"), &roots),
+            owning_repo(
+                Path::new("/p/grav/grav/.git/refs/heads/develop"),
+                &roots,
+                false
+            ),
             Some(PathBuf::from("/p/grav/grav"))
         );
-        assert_eq!(owning_repo(Path::new("/elsewhere/x"), &roots), None);
+        assert_eq!(owning_repo(Path::new("/elsewhere/x"), &roots, false), None);
+    }
+
+    #[test]
+    fn jj_internals_and_keep_refs_are_filtered_when_enabled() {
+        let prune = prune_set();
+        for ignored in [
+            "/p/r/.git/refs/jj/keep/abcdef",
+            "/p/r/.git/logs/refs/jj/keep/abcdef",
+            "/p/r/.jj/repo/store/git/objects/ab/cdef",
+            "/p/r/.jj/repo/op_store/operations/1234",
+            "/p/r/.jj/repo/index/segments/5678",
+            "/p/r/.jj/working_copy/tree_state",
+            "/p/r/.jj/repo/op_heads/heads/lock",
+            "/p/r/.jj/repo/op_heads/heads/abc123.lock",
+        ] {
+            assert!(
+                !is_interesting(Path::new(ignored), &prune, true),
+                "expected ignored: {ignored}"
+            );
+        }
+        for interesting in [
+            "/p/r/.jj/repo",
+            "/p/r/.jj/repo/op_heads/heads/0123456789abcdef0123456789abcdef",
+            "/p/r/.jj/working_copy/checkout",
+            "/p/r/src/main.rs",
+            "/p/r/.git/HEAD",
+            "/p/r/.git/refs/heads/main",
+        ] {
+            assert!(
+                is_interesting(Path::new(interesting), &prune, true),
+                "expected interesting: {interesting}"
+            );
+        }
+        // When jj is disabled, `.git/refs/jj/**` keeps the legacy `.git` rule.
+        assert!(is_interesting(
+            Path::new("/p/r/.git/refs/jj/keep/abcdef"),
+            &prune,
+            false
+        ));
+    }
+
+    #[test]
+    fn jj_owning_repo_respects_feature_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let repo = root.join("nc");
+        std::fs::create_dir_all(repo.join(".jj/repo/op_heads/heads")).unwrap();
+        let file = repo.join("src/lib.rs");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        let roots = vec![root.clone()];
+        let op_head = repo.join(".jj/repo/op_heads/heads/deadbeef");
+
+        // Disabled: `.jj` is ignored completely.
+        assert_eq!(owning_repo(&op_head, &roots, false), None);
+        assert_eq!(owning_repo(&file, &roots, false), None);
+
+        // Enabled: both metadata paths and working-tree edits resolve.
+        assert_eq!(owning_repo(&op_head, &roots, true), Some(repo.clone()));
+        assert_eq!(owning_repo(&file, &roots, true), Some(repo));
     }
 }

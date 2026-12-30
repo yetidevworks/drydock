@@ -18,17 +18,17 @@ pub const LOG_LIMIT: usize = 400;
 /// Where a diff stops. A couple of megabytes is tens of thousands of lines,
 /// far past what anyone scrolls through in a terminal, and it keeps a commit
 /// that vendored a dependency from costing a hundred megabytes of memory.
-const DIFF_CAP: usize = 2 * 1024 * 1024;
+pub(crate) const DIFF_CAP: usize = 2 * 1024 * 1024;
 
 /// How many untracked files the uncommitted entry lists.
 const UNTRACKED_LIMIT: usize = 200;
 
 /// Field and record separators for `--format`. Control characters, because
 /// they are the only things a subject line or a ref name can't contain.
-const FS: char = '\x1f';
-const RS: char = '\x1e';
+pub(crate) const FS: char = '\x1f';
+pub(crate) const RS: char = '\x1e';
 /// Marks where git's graph drawing ends and the commit's own fields begin.
-const START: char = '\x02';
+pub(crate) const START: char = '\x02';
 
 // ---------------------------------------------------------------------------
 // The commit list
@@ -101,7 +101,17 @@ pub enum Scope {
 
 /// Load the commit list. `upstream` is the checked-out branch's upstream, as
 /// `origin/develop`, when it has one.
-pub async fn load_log(root: &Path, upstream: Option<&str>, scope: Scope) -> Result<Log> {
+pub async fn load_log(
+    root: &Path,
+    vcs: crate::model::VcsKind,
+    upstream: Option<&str>,
+    behind_revset: &str,
+    snapshot_mode: crate::config::JjSnapshotMode,
+    scope: Scope,
+) -> Result<Log> {
+    if vcs.is_jj() {
+        return crate::jj::load_log(root, behind_revset, snapshot_mode, scope).await;
+    }
     let format = format!("--format={START}%H{FS}%h{FS}%an{FS}%at{FS}%P{FS}%D{FS}%s");
     let limit = format!("-n{}", LOG_LIMIT + 1);
     let mut args = vec![
@@ -369,7 +379,10 @@ const DIFF_ARGS: &[&str] = &[
     "--dst-prefix=b/",
 ];
 
-pub async fn load_commit(root: &Path, sha: &str) -> Result<Changes> {
+pub async fn load_commit(root: &Path, vcs: crate::model::VcsKind, sha: &str) -> Result<Changes> {
+    if vcs.is_jj() {
+        return crate::jj::load_commit(root, sha).await;
+    }
     let format = format!(
         "--format=%H{FS}%P{FS}%an{FS}%ae{FS}%ad{FS}%at{FS}%cn{FS}%ce{FS}%cd{FS}%D{FS}%B{RS}"
     );
@@ -411,7 +424,14 @@ pub async fn load_commit(root: &Path, sha: &str) -> Result<Changes> {
 
 /// Everything not committed yet: staged and unstaged together, against HEAD,
 /// then the untracked files by name.
-pub async fn load_uncommitted(root: &Path) -> Result<Changes> {
+pub async fn load_uncommitted(
+    root: &Path,
+    vcs: crate::model::VcsKind,
+    snapshot_mode: crate::config::JjSnapshotMode,
+) -> Result<Changes> {
+    if vcs.is_jj() {
+        return crate::jj::load_uncommitted(root, snapshot_mode).await;
+    }
     let mut diff = vec!["diff", "HEAD", "--patch"];
     diff.extend_from_slice(DIFF_ARGS);
     diff.push("--");
@@ -530,7 +550,7 @@ fn parse_stat(raw: &str) -> Vec<FileChange> {
 
 /// Parse a unified diff into lines worth drawing, numbering each one in the
 /// old and new file as it goes.
-fn parse_patch(raw: &str) -> Vec<PatchLine> {
+pub(crate) fn parse_patch(raw: &str) -> Vec<PatchLine> {
     let mut out = Vec::new();
     let mut in_hunk = false;
     let (mut old, mut new) = (0u32, 0u32);

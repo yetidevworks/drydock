@@ -354,6 +354,43 @@ drydock scan /path/to/the/worktree   # from a post-create or post-remove hook
 
 It only adds repos a full `drydock scan` would also find, so a path outside your roots, or one that's excluded, pruned or too deep, is an error and leaves the cache as it was. `--fast`, `--fetch` and `--no-cache` work as they do on a full scan, applied to just those repos.
 
+### Jujutsu (jj)
+
+Native [Jujutsu](https://github.com/jj-vcs/jj) support is opt-in and off by default (`[jj] enabled = false`). While disabled, non-colocated `.jj` repos are ignored, colocated repos (`.jj` + `.git`) are probed via `git` as usual, and zero `jj` subprocesses are spawned.
+
+When enabled (requires `jj >= 0.44.0`), both colocated and non-colocated repos are read exclusively through `jj` — drydock never falls back to `git` if `jj` is missing, too old, or fails on a repo.
+
+**Snapshots (`[jj] snapshot`)**
+
+- `"unrecorded"` (default): runs `jj --no-integrate-operation --config signing.behavior=drop` so unsaved edits are detected without polluting `jj op log`, triggering watcher loops, or prompting for signatures. Stale working copies fall back to `--ignore-working-copy` and surface `stale wc` (with a `jj workspace update-stale` hint in detail views).
+- `"record"`: ordinary `jj` snapshots without overriding signing.
+- `"off"`: recorded state only (`--ignore-working-copy`).
+
+**Columns & attention states**
+
+- `BRANCH` shows `@`'s change ID with nearby bookmarks; detached HEAD is normal in `jj` and is not flagged.
+- `AHEAD` reports unpushed non-empty commits reachable from visible heads (excluding working copies via `working_copies()`).
+- `BEHIND` compares `@` against `[jj] behind_revset` (`"trunk()"` by default), showing `?` when the target is not identifiable.
+- `conflict`, `divergent`, and `stale wc` attention states are tracked separately from working-tree file counts so they surface in the table, `--conflicted` / `c`, and detail views without skewing file counts.
+
+**Workspaces**
+
+Secondary `jj` workspaces render as `origin ↳ workspace` alongside Git worktrees, share one commit-graph probe per canonical `.jj/repo`, refresh together when `op_heads` changes, and work with `drydock scan <path>`.
+
+**History (`space`) & client hand-off (`t`)**
+
+The history view renders `jj`'s Unicode graph (`@`, `○`, `◆`, `×`, `~`), commit and `@` diffs, and unpushed/incoming flow. Set optional `[ui] jj_client_command` (for example `["jjui", "{path}"]`) to launch a `jj` client on `t`; when unset, colocated repos fall back to `git_client_command` and non-colocated repos notify with a config hint.
+
+**Fetching & freshness**
+
+Single-repo `f` runs `jj git fetch --all-remotes`, reports a summary (bookmarks updated, commits abandoned/rebased, new conflicts, working copy updated) in the status line, and refreshes all sibling workspaces. Note that `jj git fetch` creates a recorded snapshot (and may sign if configured) regardless of `[jj] snapshot`. Bulk and scheduled fetches (`F`, `ctrl-f`, `--fetch`, `remote.fetch`) skip `jj` repos unless `[jj] fetch_fleet = true`, deduplicating fetches per canonical `.jj/repo` and reporting skipped counts.
+
+**Differences from Git worth knowing**
+
+- Tag timestamps reflect the tagged commit's timestamp (`commit date` in detail views) rather than Git's tagger date.
+- `FETCHED` is a lower bound (`max` of `FETCH_HEAD`, the latest 200 `jj op log` entries, and drydock's own persisted `jj-fetched.json` timestamps), because a manual no-op `jj git fetch` leaves no trace. Observed op-log fetch timestamps are persisted so they survive beyond the 200-operation window.
+- Release holds (`h` / `drydock hold`) pin to `@-` (or sorted parent commit IDs for a merge `@`), so editing `@` keeps the hold active while `jj new` or rewriting `@-` lifts it.
+
 ### Visibility
 
 The VISIBILITY column shows whether each repo is public, private, or (on
@@ -518,6 +555,12 @@ timeout = "20s"              # per repo, then it's given up on
 enabled = false               # see "Visibility"; requires `gh`
 interval = "24h"
 
+[jj]
+enabled = false              # see "Jujutsu (jj)"; requires `jj >= 0.44.0`
+snapshot = "unrecorded"      # unrecorded | record | off
+fetch_fleet = false          # opt-in for bulk/scheduled fetch (F, ctrl-f, --fetch)
+behind_revset = "trunk()"    # target revset for the BEHIND column
+
 [ui]
 # columns = [...]            # unset = the defaults; the `C` key writes this
 history_wrap = false         # wrap long diff lines in the history view; `W` writes this
@@ -528,6 +571,7 @@ default_since = ""           # e.g. "1w"
 editor_command = ["zed", "{path}"]              # O
 file_manager_command = ["open", "{path}"]      # o — `open -R` reveals instead
 git_client_command = ["open", "-a", "Tower", "{path}"]      # t
+# jj_client_command = ["jjui", "{path}"]  # optional; overrides `t` on jj repos
 terminal_command = ["open", "-a", "Terminal", "{path}"]     # T and ctrl-o
 
 [keys]                       # the keys for the commands above
@@ -601,7 +645,7 @@ reachable tag.
 ## Development
 
 ```sh
-make check        # fmt, clippy with -D warnings, and tests
+make check        # fmt, clippy with -D warnings, and tests (requires jj >= 0.44.0)
 cargo test
 cargo test -- --ignored    # plus the slow watcher-startup regression test
 ```
