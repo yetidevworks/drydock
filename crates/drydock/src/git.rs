@@ -734,6 +734,15 @@ fn worktree_origin(git_dir: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Shared repository origin for grouping fetches: the main checkout for a
+/// linked worktree, or the checkout's canonical path otherwise.
+pub fn fetch_origin(root: &Path) -> PathBuf {
+    resolve_git_dir(root)
+        .ok()
+        .and_then(|git_dir| worktree_origin(&git_dir))
+        .unwrap_or_else(|| root.canonicalize().unwrap_or_else(|_| root.to_path_buf()))
+}
+
 /// A repository and every linked worktree it has right now.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Family {

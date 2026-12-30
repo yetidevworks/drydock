@@ -364,6 +364,34 @@ pub struct FetchReport {
     pub failed: usize,
 }
 
+/// Group items by a caller-supplied origin key, preserving first-seen group
+/// and member order.
+pub fn group_by_origin<T, K: Eq + std::hash::Hash>(
+    items: Vec<T>,
+    key_of: impl Fn(&T) -> K,
+) -> Vec<(K, Vec<T>)> {
+    let mut members: Vec<Vec<T>> = Vec::new();
+    let mut index: HashMap<K, usize> = HashMap::new();
+    for item in items {
+        let key = key_of(&item);
+        if let Some(&idx) = index.get(&key) {
+            members[idx].push(item);
+        } else {
+            let idx = members.len();
+            index.insert(key, idx);
+            members.push(vec![item]);
+        }
+    }
+    let mut keys: Vec<Option<K>> = (0..members.len()).map(|_| None).collect();
+    for (key, idx) in index {
+        keys[idx] = Some(key);
+    }
+    keys.into_iter()
+        .zip(members)
+        .map(|(k, v)| (k.expect("every group has a key"), v))
+        .collect()
+}
+
 /// Fetch every one of these repos that has a remote, bounded by
 /// `remote.concurrency`, before anything gets probed.
 ///
@@ -373,50 +401,74 @@ pub struct FetchReport {
 /// rather than fetched, since `git fetch` there is a process spawned to do
 /// nothing.
 ///
+/// Linked worktrees sharing a git origin are grouped so each origin runs a
+/// single `git fetch` (from the origin checkout itself, so shared `FETCH_HEAD`
+/// always updates), and [`FetchReport`] counts distinct origin fetches.
+///
 /// Failures are counted and logged, never fatal. A remote that's unreachable,
 /// wants a password, or times out leaves that repo's counts exactly as stale
 /// as they already were, which is strictly better than abandoning the sweep.
 pub async fn fetch_all(cfg: Arc<Config>, roots: Vec<PathBuf>) -> FetchReport {
-    let with_remotes: Vec<PathBuf> = tokio::task::spawn_blocking(move || {
-        roots
+    let groups = tokio::task::spawn_blocking(move || {
+        let with_remotes: Vec<PathBuf> = roots
             .into_iter()
             .filter(|root| git::quick_remote_url(root).is_some())
-            .collect()
+            .collect();
+        group_by_origin(with_remotes, |r| git::fetch_origin(r))
     })
     .await
     .unwrap_or_default();
 
-    if with_remotes.is_empty() {
+    let attempted = groups.len();
+    if attempted == 0 {
         return FetchReport::default();
     }
 
     let timeout = cfg.remote_timeout();
     let limit = Arc::new(Semaphore::new(cfg.remote.concurrency.max(1)));
-    let failed = Arc::new(AtomicUsize::new(0));
     let mut set = JoinSet::new();
 
-    for root in &with_remotes {
-        let root = root.clone();
+    for (origin, members) in groups {
+        let fetch_root = members
+            .iter()
+            .find(|r| *r == &origin)
+            .cloned()
+            .unwrap_or_else(|| members[0].clone());
         let limit = limit.clone();
-        let failed = failed.clone();
         set.spawn(async move {
             let _permit = limit.acquire().await;
-            if let Err(err) = git::fetch(&root, timeout).await {
-                tracing::debug!(
-                    repo = %root.display(),
-                    error = %format!("{err:#}"),
-                    "fetch failed"
-                );
-                failed.fetch_add(1, Ordering::Relaxed);
+            match git::fetch(&fetch_root, timeout).await {
+                Ok(()) => false,
+                Err(err) => {
+                    tracing::debug!(
+                        repo = %fetch_root.display(),
+                        error = %format!("{err:#}"),
+                        "fetch failed"
+                    );
+                    true
+                }
             }
         });
     }
-    while set.join_next().await.is_some() {}
 
-    FetchReport {
-        attempted: with_remotes.len(),
-        failed: failed.load(Ordering::Relaxed),
+    let mut completed = 0usize;
+    let mut failed = 0usize;
+    while let Some(res) = set.join_next().await {
+        match res {
+            Ok(did_fail) => {
+                completed += 1;
+                if did_fail {
+                    failed += 1;
+                }
+            }
+            Err(err) => {
+                tracing::warn!(%err, "fetch task failed");
+            }
+        }
     }
+    failed += attempted.saturating_sub(completed);
+
+    FetchReport { attempted, failed }
 }
 
 /// Probe one repo end to end. Used for `drydock status <path>` and by the
@@ -978,5 +1030,117 @@ mod tests {
                 crate::model::Visibility::Public
             ))
         );
+    }
+
+    fn run_git(cwd: &std::path::Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .env("GIT_AUTHOR_NAME", "t")
+            .env("GIT_AUTHOR_EMAIL", "t@e")
+            .env("GIT_COMMITTER_NAME", "t")
+            .env("GIT_COMMITTER_EMAIL", "t@e")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn group_by_origin_and_fetch_all_deduplicate_worktrees() {
+        let grouped = group_by_origin(vec![("a", 1), ("b", 2), ("a", 3)], |x| x.0);
+        assert_eq!(
+            grouped,
+            vec![("a", vec![("a", 1), ("a", 3)]), ("b", vec![("b", 2)])]
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let remote = base.join("remote.git");
+        let main_wt = base.join("app");
+        let linked_wt = base.join("app-feat");
+        let pusher = base.join("pusher");
+
+        run_git(
+            &base,
+            &[
+                "init",
+                "-q",
+                "--bare",
+                "-b",
+                "main",
+                remote.to_str().unwrap(),
+            ],
+        );
+        run_git(
+            &base,
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                main_wt.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(main_wt.join("f.txt"), "v1\n").unwrap();
+        run_git(&main_wt, &["add", "."]);
+        run_git(&main_wt, &["commit", "-qm", "init"]);
+        run_git(&main_wt, &["push", "-q", "-u", "origin", "HEAD"]);
+        run_git(
+            &main_wt,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat",
+                linked_wt.to_str().unwrap(),
+            ],
+        );
+        run_git(
+            &base,
+            &[
+                "clone",
+                "-q",
+                remote.to_str().unwrap(),
+                pusher.to_str().unwrap(),
+            ],
+        );
+
+        std::fs::write(pusher.join("f.txt"), "v2\n").unwrap();
+        run_git(&pusher, &["add", "."]);
+        run_git(&pusher, &["commit", "-qm", "upstream"]);
+        run_git(&pusher, &["push", "-q"]);
+
+        let cfg = Arc::new(Config::default());
+        let report = fetch_all(cfg.clone(), vec![main_wt.clone(), linked_wt.clone()]).await;
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.failed, 0);
+        assert_eq!(
+            git::probe_refs(&main_wt, &cfg)
+                .await
+                .unwrap()
+                .current_branch()
+                .unwrap()
+                .behind,
+            1
+        );
+
+        run_git(
+            &main_wt,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                base.join("missing.git").to_str().unwrap(),
+            ],
+        );
+        let report = fetch_all(cfg, vec![main_wt, linked_wt]).await;
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.failed, 1);
     }
 }

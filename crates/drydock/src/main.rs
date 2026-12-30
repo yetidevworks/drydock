@@ -581,16 +581,9 @@ async fn cmd_scan_one(
     }
 
     let fetch = if fetch && !wanted.is_empty() {
-        // Linked worktrees share their repo's refs, so one fetch per family
-        // covers all of them.
-        let mut once: Vec<PathBuf> = Vec::new();
-        for family in &families {
-            if let Some(d) = wanted.iter().find(|d| family.members.contains(&d.root)) {
-                once.push(d.root.clone());
-            }
-        }
+        let roots: Vec<PathBuf> = wanted.iter().map(|d| d.root.clone()).collect();
         eprintln!("drydock: fetching...");
-        Some(probe::fetch_all(cfg.clone(), once).await)
+        Some(probe::fetch_all(cfg.clone(), roots).await)
     } else {
         None
     };
@@ -641,8 +634,13 @@ async fn cmd_scan_one(
     if let Some(report) = fetch {
         if report.failed > 0 {
             println!(
-                "The fetch failed for {}, which shows its last known counts.",
-                count_of("repo", report.failed)
+                "The fetch failed for {}, {}.",
+                count_of("repo", report.failed),
+                if report.failed == 1 {
+                    "which shows its last known counts"
+                } else {
+                    "which show their last known counts"
+                }
             );
         }
     }
