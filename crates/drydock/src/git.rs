@@ -723,35 +723,27 @@ fn worktree_origin(git_dir: &Path) -> Option<PathBuf> {
     if !is_linked_worktree(git_dir) {
         return None;
     }
+    Some(shared_origin(git_dir))
+}
+
+/// The checkout that owns a git dir, or the shared git dir itself when it
+/// isn't named `.git` (a bare repo, or a `.bare` layout).
+fn shared_origin(git_dir: &Path) -> PathBuf {
     let common = common_git_dir(git_dir);
     // `commondir` is usually `../..`, so the joined path needs resolving
     // before its last segment means anything.
     let common = common.canonicalize().unwrap_or(common);
-    if common.file_name().is_some_and(|n| n == ".git") {
-        common.parent().map(Path::to_path_buf)
-    } else {
-        Some(common)
+    match common.parent() {
+        Some(parent) if common.file_name().is_some_and(|n| n == ".git") => parent.to_path_buf(),
+        _ => common,
     }
 }
 
-/// Canonical repository origin for fetching: the main checkout (or bare
-/// container) when the common git dir ends in `.git`, the canonical common git
-/// dir itself for `.bare` / `--separate-git-dir` / standalone bare repos, and
-/// the canonicalised checkout path as a fallback. Grouping fetches by this key
-/// ensures linked worktrees share one `git fetch` and always update the shared
-/// `FETCH_HEAD`.
+/// What to group fetches by: the same path for a repo and all its worktrees.
 pub fn fetch_origin(root: &Path) -> PathBuf {
-    if let Ok(git_dir) = resolve_git_dir(root) {
-        let common = common_git_dir(&git_dir);
-        let common = common.canonicalize().unwrap_or(common);
-        if common.file_name().is_some_and(|n| n == ".git") {
-            if let Some(parent) = common.parent() {
-                return parent.to_path_buf();
-            }
-        }
-        return common;
-    }
-    root.canonicalize().unwrap_or_else(|_| root.to_path_buf())
+    resolve_git_dir(root)
+        .map(|git_dir| shared_origin(&git_dir))
+        .unwrap_or_else(|_| root.to_path_buf())
 }
 
 /// A repository and every linked worktree it has right now.
@@ -997,41 +989,32 @@ fn tag_eq_version(tag: &str, version: &str) -> bool {
 /// pushed is exactly what `needs release` is built to find. Pruning branches
 /// is safe because a remote-tracking branch is a copy of the remote's; a tag
 /// is not.
+///
+/// Pointed at the shared git dir, so fetching from a linked worktree writes
+/// the `FETCH_HEAD` that [`last_fetch_at`] reads rather than one of its own.
 pub async fn fetch(root: &Path, timeout: Duration) -> Result<()> {
-    // Bare repositories and standalone common git dirs (e.g. `.bare` or
-    // `--separate-git-dir`) must be addressed via `--git-dir` rather than
-    // `-C`, or git refuses them when `safe.bareRepository=explicit` is set.
-    let explicit_git_dir = match resolve_git_dir(root) {
-        Ok(git_dir) if scan_git_config(&git_dir).bare => Some(git_dir),
-        Ok(_) => None,
-        Err(_) if root.join("HEAD").is_file() => Some(root.to_path_buf()),
-        Err(_) => None,
-    };
+    let git_dir = common_git_dir(&resolve_git_dir(root)?);
     let mut cmd = Command::new("git");
-    cmd.arg("--no-optional-locks");
-    match explicit_git_dir {
-        Some(git_dir) => {
-            cmd.arg("--git-dir").arg(git_dir);
-        }
-        None => {
-            cmd.arg("-C").arg(root);
-        }
-    }
-    cmd.args([
-        "-c",
-        "credential.interactive=false",
-        "fetch",
-        "--all",
-        "--prune",
-        "--quiet",
-    ])
-    .env("GIT_OPTIONAL_LOCKS", "0")
-    .env("GIT_TERMINAL_PROMPT", "0")
-    .env("GIT_ASKPASS", "")
-    .env("SSH_ASKPASS", "")
-    .env("LC_ALL", "C")
-    .stdin(std::process::Stdio::null())
-    .kill_on_drop(true);
+    cmd.arg("--no-optional-locks")
+        .arg("-C")
+        .arg(root)
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args([
+            "-c",
+            "credential.interactive=false",
+            "fetch",
+            "--all",
+            "--prune",
+            "--quiet",
+        ])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_ASKPASS", "")
+        .env("SSH_ASKPASS", "")
+        .env("LC_ALL", "C")
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true);
 
     let output = tokio::time::timeout(timeout, cmd.output())
         .await
