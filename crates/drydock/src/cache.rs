@@ -9,9 +9,14 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::model::RepoStatus;
 use crate::paths;
+
+/// Monotonic suffix so concurrent saves (e.g. a sweep and a fetch completing
+/// together) never collide on the same temp file before renaming into place.
+static SAVE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Bump when the stored structs change shape in a way that makes old entries
 /// misleading rather than merely incomplete.
@@ -69,11 +74,19 @@ pub fn save(repos: &[RepoStatus]) -> Result<()> {
         repos: repos.to_vec(),
     };
     let body = serde_json::to_string(&cache).context("Serializing cache")?;
-    // Write via a temp file so an interrupted save can't leave a truncated
-    // cache behind.
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, body).with_context(|| format!("Writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("Replacing {}", path.display()))?;
+    // Write via a unique temp file so an interrupted save can't leave a
+    // truncated cache behind and concurrent writers can't clobber each other's
+    // temp file mid-write.
+    let seq = SAVE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+    if let Err(err) = std::fs::write(&tmp, body) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("Writing {}", tmp.display()));
+    }
+    if let Err(err) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("Replacing {}", path.display()));
+    }
     Ok(())
 }
 

@@ -45,8 +45,9 @@ use keys::{HandOff, Keys};
 /// How long a status message stays on screen.
 const MESSAGE_TTL: Duration = Duration::from_secs(6);
 
-/// Repaint cadence while a sweep is running, so the spinner reads as motion.
-/// When idle, only every fourth tick repaints.
+/// Repaint cadence while background work (a sweep, fetch, or history load) is
+/// running, so the spinner reads as motion. When idle, only every fourth tick
+/// repaints.
 const TICK: Duration = Duration::from_millis(250);
 
 /// How long a sweep may claim to be running before the next one starts anyway.
@@ -82,6 +83,23 @@ pub const SINCE_PRESETS: &[(&str, &str)] = &[
     ("3", "1w"),
     ("4", "1mo"),
 ];
+
+/// Progress of in-flight fetches, counted per distinct git origin.
+/// Overlapping triggers (`f`, `F`, `ctrl-f`, auto-fetch) fold into the same
+/// run and skip any origin already in flight; everything resets once the last
+/// origin reports back. `total` counts queued origin fetches in the current
+/// run.
+#[derive(Debug, Default)]
+pub struct FetchProgress {
+    /// In-flight origin -> display slug for the spinner and completion summary.
+    in_flight: HashMap<PathBuf, String>,
+    pub total: usize,
+    pub done: usize,
+    pub failed: usize,
+    /// `(slug, reason)` of the first failed origin in this run, used in the
+    /// completion summary.
+    first_failure: Option<(String, String)>,
+}
 
 /// A header edge held down by the mouse.
 #[derive(Clone, Copy, Debug)]
@@ -127,6 +145,12 @@ pub struct App {
     /// Sweep progress: how many repos have reported, and out of how many.
     pub progress: (usize, usize),
     pub sweeping: bool,
+    /// In-flight remote fetch progress, tracked apart from sweeps so the two
+    /// can overlap without stepping on each other's counters.
+    pub fetch: FetchProgress,
+    /// Shared across all fetch triggers so `remote.concurrency` caps parallel
+    /// `git fetch` processes.
+    fetch_limit: Arc<tokio::sync::Semaphore>,
     pub timings: Timings,
     /// When the last sweep finished, as unix seconds. Wall clock rather than
     /// an `Instant`, because `Instant` stops while the machine is asleep and
@@ -135,7 +159,7 @@ pub struct App {
     /// When the in-flight sweep started, for the stuck check.
     sweep_started: Option<Instant>,
     pub watching: bool,
-    /// Advances every tick; drives the scanning spinner.
+    /// Advances every tick; drives the activity spinner.
     pub spinner: usize,
     pub now: i64,
     pub rows_on_screen: usize,
@@ -201,6 +225,7 @@ impl App {
         // Resolved before `cfg` moves into the struct.
         let columns = cfg.columns();
         let column_widths = cfg.ui.column_widths.clone();
+        let fetch_limit = Arc::new(tokio::sync::Semaphore::new(cfg.remote.concurrency.max(1)));
         let (keys, keys_problem) = match Keys::resolve(&cfg.keys) {
             Ok(keys) => (keys, None),
             Err(problem) => (Keys::default(), Some(problem)),
@@ -233,6 +258,8 @@ impl App {
             groups: Vec::new(),
             progress: (0, 0),
             sweeping: false,
+            fetch: FetchProgress::default(),
+            fetch_limit,
             timings: Timings::default(),
             last_sweep_at: None,
             sweep_started: None,
@@ -322,9 +349,11 @@ impl App {
         SPINNER[self.spinner % SPINNER.len()]
     }
 
-    /// What the dashboard is busy doing, if anything, for the header and the
-    /// empty-table placeholder.
-    pub fn activity_note(&self) -> Option<String> {
+    pub fn fetching(&self) -> bool {
+        !self.fetch.in_flight.is_empty()
+    }
+
+    pub fn sweep_note(&self) -> Option<String> {
         if !self.sweeping {
             return None;
         }
@@ -334,6 +363,29 @@ impl App {
         } else {
             format!("scanning {done}/{total} repos")
         })
+    }
+
+    pub fn fetch_note(&self) -> Option<String> {
+        if !self.fetching() {
+            return None;
+        }
+        if self.fetch.total == 1 {
+            if let Some(slug) = self.fetch.in_flight.values().next() {
+                return Some(format!("fetching {slug}"));
+            }
+        }
+        Some(format!(
+            "fetching {}/{} repos",
+            self.fetch.done, self.fetch.total
+        ))
+    }
+
+    /// What the dashboard is busy doing, if anything, for the header and the
+    /// status bar. Only the highest-precedence active activity is shown:
+    /// faster work comes first, so a brief sweep isn't hidden behind a long
+    /// fleet fetch.
+    pub fn activity_note(&self) -> Option<String> {
+        self.sweep_note().or_else(|| self.fetch_note())
     }
 
     /// Every column, in picker order: the ones on screen first in the order
@@ -575,6 +627,13 @@ enum Input {
     Resweep,
     /// The periodic fetch is due, if one is configured.
     AutoFetch,
+    /// One git origin finished fetching (or failed to) and its member rows were
+    /// re-read. `refs` is empty if the worker task aborted before that.
+    Fetched {
+        origin: PathBuf,
+        refs: Vec<(PathBuf, crate::model::RefsInfo)>,
+        error: Option<String>,
+    },
     /// Git answering the history view.
     History(Box<history::Loaded>),
     Tick,
@@ -708,14 +767,14 @@ async fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut A
         let Some(input) = rx.recv().await else { break };
         match input {
             Input::Tick => {
-                // While a sweep is running, every tick repaints so the spinner
-                // turns and the counter climbs. Idle, repaint about once a
-                // second, which is often enough for the age column and quiet
-                // enough to leave open all day.
+                // While background work is running, every tick repaints so the
+                // spinner turns and the counter climbs. Idle, repaint about
+                // once a second, which is often enough for the age column and
+                // quiet enough to leave open all day.
                 app.spinner = app.spinner.wrapping_add(1);
                 idle_ticks += 1;
                 let loading = app.history.as_ref().is_some_and(|h| h.loading());
-                if app.sweeping || loading || idle_ticks >= 4 {
+                if app.sweeping || app.fetching() || loading || idle_ticks >= 4 {
                     idle_ticks = 0;
                     dirty = true;
                 }
@@ -763,20 +822,18 @@ async fn run_loop(terminal: &mut Terminal<CrosstermBackend<Stdout>>, app: &mut A
                 dirty = true;
             }
             Input::AutoFetch => {
-                let roots: Vec<PathBuf> = app
-                    .repos
-                    .iter()
-                    .filter(|r| {
-                        r.refs
-                            .as_ref()
-                            .and_then(|refs| refs.remote_url.as_ref())
-                            .is_some()
-                    })
-                    .map(|r| r.root.clone())
-                    .collect();
-                if !roots.is_empty() {
-                    app.notify(format!("Fetching {} repos in the background", roots.len()));
-                    spawn_fetch(app, &tx, roots);
+                let roots = fleet_roots(app);
+                if spawn_fetch(app, &tx, roots) > 0 {
+                    dirty = true;
+                }
+            }
+            Input::Fetched {
+                origin,
+                refs,
+                error,
+            } => {
+                if handle_fetched(app, origin, refs, error, &tx) && !app.sweeping {
+                    let _ = cache::save(&app.repos);
                 }
                 dirty = true;
             }
@@ -1442,8 +1499,13 @@ fn fetch_selected(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
     }
     let root = repo.root.clone();
     let slug = repo.slug();
-    app.notify(format!("Fetching {slug}"));
-    spawn_fetch(app, tx, vec![root]);
+    if spawn_fetch(app, tx, vec![root]) == 0 {
+        if app.fetch.total > 1 {
+            app.notify(format!("Already queued to fetch {slug}"));
+        } else {
+            app.notify(format!("Already fetching {slug}"));
+        }
+    }
 }
 
 /// Fetch everything currently on screen. Bounded by the configured concurrency,
@@ -1466,8 +1528,9 @@ fn fetch_visible(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
         app.notify("Nothing on screen has a remote");
         return;
     }
-    app.notify(format!("Fetching {} repos", roots.len()));
-    spawn_fetch(app, tx, roots);
+    if spawn_fetch(app, tx, roots) == 0 {
+        app.notify("Already fetching everything on screen");
+    }
 }
 
 /// Fetch every repo in the fleet, filters and scrolling irrelevant.
@@ -1483,11 +1546,9 @@ fn fetch_fleet(app: &mut App, tx: &mpsc::UnboundedSender<Input>) {
         app.notify("Nothing in the fleet has a remote");
         return;
     }
-    app.notify(format!(
-        "Fetching all {} repos with a remote, rows update as they land",
-        roots.len()
-    ));
-    spawn_fetch(app, tx, roots);
+    if spawn_fetch(app, tx, roots) == 0 {
+        app.notify("Already fetching the fleet");
+    }
 }
 
 /// Every repo with a remote, `app.visible` deliberately not consulted.
@@ -1504,45 +1565,257 @@ fn fleet_roots(app: &App) -> Vec<PathBuf> {
         .collect()
 }
 
-fn spawn_fetch(app: &App, tx: &mpsc::UnboundedSender<Input>, roots: Vec<PathBuf>) {
-    let cfg = app.cfg.clone();
-    let tx = tx.clone();
-    // The current rows come along as the cache, so re-probing after a fetch
-    // updates the tracking counts without discarding working-tree numbers.
-    let known: HashMap<PathBuf, RepoStatus> = roots
-        .iter()
+/// Origin key for a TUI row: `worktree_of` for a linked worktree, or `root`.
+fn fetch_origin_for(status: &RepoStatus) -> PathBuf {
+    status
+        .worktree_of()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| git::fetch_origin(&status.root))
+}
+
+/// Record any of `roots` whose git origin is not already in flight into
+/// `app.fetch` and return the grouped `(origin, members)` pairs to fetch.
+/// Members include sibling worktrees nobody asked for, since the fetch moves
+/// their counts too.
+fn enqueue_fetch(app: &mut App, roots: Vec<PathBuf>) -> Vec<(PathBuf, Vec<PathBuf>)> {
+    let single_request = roots.len() == 1;
+    let candidates: Vec<(PathBuf, usize)> = roots
+        .into_iter()
         .filter_map(|root| {
-            app.by_root
-                .get(root)
-                .map(|&i| (root.clone(), app.repos[i].clone()))
+            let &idx = app.by_root.get(&root)?;
+            let origin = fetch_origin_for(&app.repos[idx]);
+            (!app.fetch.in_flight.contains_key(&origin)).then_some((origin, idx))
         })
         .collect();
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+
+    let grouped = probe::group_by_origin(candidates, |(origin, _)| origin.clone());
+    let mut to_fetch = Vec::with_capacity(grouped.len());
+    for (origin, requested) in grouped {
+        let mut indices: Vec<usize> = Vec::new();
+        for (_, idx) in requested {
+            if !indices.contains(&idx) {
+                indices.push(idx);
+            }
+        }
+        for (idx, repo) in app.repos.iter().enumerate() {
+            let sibling = repo.root == origin || repo.worktree_of() == Some(origin.as_path());
+            if sibling && !indices.contains(&idx) {
+                indices.push(idx);
+            }
+        }
+        let slug_idx = if single_request {
+            indices[0]
+        } else {
+            indices
+                .iter()
+                .copied()
+                .find(|&idx| app.repos[idx].worktree_of().is_none())
+                .unwrap_or(indices[0])
+        };
+        app.fetch
+            .in_flight
+            .insert(origin.clone(), app.repos[slug_idx].slug());
+        app.fetch.total += 1;
+        let members = indices
+            .into_iter()
+            .map(|idx| app.repos[idx].root.clone())
+            .collect();
+        to_fetch.push((origin, members));
+    }
+    to_fetch
+}
+
+/// Ensures every queued origin delivers a terminal `Input::Fetched` even if
+/// its worker task panics or is cancelled, so `FetchProgress::in_flight` can
+/// never wedge permanently.
+struct FetchGuard {
+    origin: Option<PathBuf>,
+    tx: mpsc::UnboundedSender<Input>,
+}
+
+impl FetchGuard {
+    fn new(origin: PathBuf, tx: mpsc::UnboundedSender<Input>) -> Self {
+        Self {
+            origin: Some(origin),
+            tx,
+        }
+    }
+
+    fn complete(&mut self) {
+        self.origin = None;
+    }
+}
+
+impl Drop for FetchGuard {
+    fn drop(&mut self) {
+        if let Some(origin) = self.origin.take() {
+            let _ = self.tx.send(Input::Fetched {
+                origin,
+                refs: Vec::new(),
+                error: Some("fetch task aborted".into()),
+            });
+        }
+    }
+}
+
+fn spawn_fetch(app: &mut App, tx: &mpsc::UnboundedSender<Input>, roots: Vec<PathBuf>) -> usize {
+    let groups = enqueue_fetch(app, roots);
+    let added = groups.len();
+    if added == 0 {
+        return 0;
+    }
+
+    let cfg = app.cfg.clone();
+    let tx = tx.clone();
+    let limit = app.fetch_limit.clone();
 
     tokio::spawn(async move {
         let timeout = cfg.remote_timeout();
-        let limit = Arc::new(tokio::sync::Semaphore::new(cfg.remote.concurrency.max(1)));
         let mut set = tokio::task::JoinSet::new();
 
-        for (root, previous) in known {
+        for (origin, members) in groups {
             let cfg = cfg.clone();
             let tx = tx.clone();
             let limit = limit.clone();
+            let mut guard = FetchGuard::new(origin.clone(), tx.clone());
             set.spawn(async move {
-                let _permit = limit.acquire().await;
-                if let Err(err) = git::fetch(&root, timeout).await {
-                    tracing::debug!(repo = %root.display(), error = %format!("{err:#}"), "fetch failed");
-                }
-                let d = crate::discover::Discovered {
-                    root: root.clone(),
-                    group: previous.group.clone(),
-                    name: previous.name.clone(),
+                let fetch_root = members[0].clone();
+
+                // Scope the concurrency permit to `git::fetch` only.
+                let fetch_error = {
+                    let _permit = limit.acquire().await;
+                    match git::fetch(&fetch_root, timeout).await {
+                        Ok(()) => None,
+                        Err(err) => {
+                            tracing::debug!(
+                                repo = %fetch_root.display(),
+                                error = %format!("{err:#}"),
+                                "fetch failed"
+                            );
+                            Some(format!("{err:#}"))
+                        }
+                    }
                 };
-                let status = probe::probe_one(&d, &cfg, Some(&previous), Tier::Refs, false).await;
-                let _ = tx.send(Input::Probe(probe::Event::Refs(Box::new(status))));
+
+                // Only refs: a fetch changes nothing else about a repo.
+                let mut refs = Vec::with_capacity(members.len());
+                let mut error = fetch_error;
+                for root in members {
+                    match git::probe_refs(&root, &cfg).await {
+                        Ok(info) => refs.push((root, info)),
+                        Err(err) => error = error.or(Some(format!("{err:#}"))),
+                    }
+                }
+                let _ = tx.send(Input::Fetched {
+                    origin,
+                    refs,
+                    error,
+                });
+                guard.complete();
             });
         }
-        while set.join_next().await.is_some() {}
+        while let Some(res) = set.join_next().await {
+            if let Err(err) = res {
+                tracing::warn!(error = %err, "fetch task did not finish cleanly");
+            }
+        }
     });
+
+    added
+}
+
+/// Apply one completed origin fetch result. Returns `true` when the last
+/// in-flight origin has landed, so the caller can persist the updated rows to
+/// cache.
+fn handle_fetched(
+    app: &mut App,
+    origin: PathBuf,
+    refs: Vec<(PathBuf, crate::model::RefsInfo)>,
+    error: Option<String>,
+    tx: &mpsc::UnboundedSender<Input>,
+) -> bool {
+    let Some(slug) = app.fetch.in_flight.remove(&origin) else {
+        return false;
+    };
+
+    let mut updated_roots = Vec::new();
+    for (root, info) in refs {
+        if let Some(&idx) = app.by_root.get(&root) {
+            let repo = &mut app.repos[idx];
+            repo.refs = Some(info);
+            repo.refs_probed_at = git::now_unix();
+            repo.error = None;
+            updated_roots.push(root);
+        }
+    }
+    if !updated_roots.is_empty() {
+        app.recompute();
+        for root in updated_roots {
+            history::on_repo_update(app, &root, tx);
+        }
+    }
+
+    app.fetch.done += 1;
+    if let Some(reason) = error {
+        app.fetch.failed += 1;
+        if app.fetch.first_failure.is_none() {
+            let line = reason.lines().next().unwrap_or(&reason).to_string();
+            app.fetch.first_failure = Some((slug.clone(), line));
+        }
+    }
+
+    if app.fetch.in_flight.is_empty() {
+        let summary = fetch_completion_message(&app.fetch, &slug);
+        app.fetch = FetchProgress::default();
+        app.notify(summary);
+        return true;
+    }
+    false
+}
+
+fn fetch_completion_message(fetch: &FetchProgress, last_slug: &str) -> String {
+    if fetch.failed == 0 {
+        if fetch.total == 1 {
+            format!("Fetched {last_slug}")
+        } else {
+            format!("Fetched {} repos", fetch.total)
+        }
+    } else if fetch.failed == fetch.total {
+        if fetch.total == 1 {
+            match &fetch.first_failure {
+                Some((slug, reason)) => format!("{slug}: {reason}"),
+                None => format!("Could not fetch {last_slug}"),
+            }
+        } else {
+            match &fetch.first_failure {
+                Some((slug, reason)) => {
+                    format!(
+                        "Fetch failed for all {} repos ({slug}: {reason})",
+                        fetch.total
+                    )
+                }
+                None => format!("Fetch failed for all {} repos", fetch.total),
+            }
+        }
+    } else {
+        let ok = fetch.total - fetch.failed;
+        match &fetch.first_failure {
+            Some((slug, reason)) if fetch.failed == 1 => {
+                format!("Fetched {ok} of {} repos ({slug}: {reason})", fetch.total)
+            }
+            Some((slug, reason)) => format!(
+                "Fetched {ok} of {} repos, {} failed ({slug}: {reason})",
+                fetch.total, fetch.failed
+            ),
+            None => format!(
+                "Fetched {ok} of {} repos ({} failed)",
+                fetch.total, fetch.failed
+            ),
+        }
+    }
 }
 
 /// What pressing `h` on a repo should do. Split out from the keypress itself
@@ -2530,5 +2803,236 @@ mod tests {
             web_url("ssh://git@git.example.com/team/repo.git"),
             "https://git.example.com/team/repo"
         );
+    }
+
+    fn dummy_refs(fetched_at: Option<i64>, worktree_of: Option<PathBuf>) -> crate::model::RefsInfo {
+        crate::model::RefsInfo {
+            head: crate::model::Head::Branch("main".into()),
+            branches: Vec::new(),
+            last_commit: None,
+            stashes: 0,
+            operation: None,
+            newest_tag: None,
+            described_tag: None,
+            commits_since_tag: None,
+            since_tag_subjects: Vec::new(),
+            tags_orphaned: false,
+            index_mtime: None,
+            fetched_at,
+            remote_url: Some("git@github.com:o/r.git".into()),
+            changelog: None,
+            is_bare: false,
+            is_shallow: false,
+            worktree_of,
+        }
+    }
+
+    #[test]
+    fn fetch_progress_precedence_placeholder_and_summaries() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = app_with(4);
+        let roots: Vec<PathBuf> = app.repos.iter().map(|r| r.root.clone()).collect();
+        let finish = |app: &mut App, idx: usize, err: Option<&str>| {
+            handle_fetched(
+                app,
+                roots[idx].clone(),
+                vec![(roots[idx].clone(), dummy_refs(None, None))],
+                err.map(String::from),
+                &tx,
+            )
+        };
+
+        // Single-repo progress, clean completion, and failure naming (including
+        // when the sole repo was removed mid-fetch).
+        assert_eq!(enqueue_fetch(&mut app, vec![roots[0].clone()]).len(), 1);
+        assert_eq!(app.activity_note().as_deref(), Some("fetching g/r0"));
+        assert!(finish(&mut app, 0, None));
+        assert!(!app.fetching());
+        assert_eq!(app.active_message(), Some("Fetched g/r0"));
+
+        enqueue_fetch(&mut app, vec![roots[0].clone()]);
+        app.retain_roots(&roots[1..]);
+        assert!(handle_fetched(
+            &mut app,
+            roots[0].clone(),
+            Vec::new(),
+            Some("fetch timed out after 30s".into()),
+            &tx,
+        ));
+        assert_eq!(
+            app.active_message(),
+            Some("g/r0: fetch timed out after 30s")
+        );
+
+        // Batch progress, sweep precedence, and empty-table placeholder.
+        let mut app = app_with(4);
+        app.sweeping = true;
+        app.progress = (2, 10);
+        assert_eq!(enqueue_fetch(&mut app, roots[..3].to_vec()).len(), 3);
+        assert_eq!(app.activity_note().as_deref(), Some("scanning 2/10 repos"));
+        let frame = render_once(&app, 140, 20).expect("render");
+        assert!(frame.contains("scanning 2/10 repos") && !frame.contains("fetching"));
+
+        app.visible.clear();
+        let frame = render_once(&app, 140, 20).expect("render");
+        assert!(
+            !frame.contains("First scan") && frame.contains("Nothing matches the current filters")
+        );
+
+        // Mid-sweep fetch completion must not perturb sweep progress.
+        assert!(!finish(&mut app, 0, None));
+        assert_eq!(app.progress, (2, 10));
+
+        // Sweep ends -> fetch surfaces; filtered-empty table still isn't "First scan".
+        app.sweeping = false;
+        assert_eq!(app.activity_note().as_deref(), Some("fetching 1/3 repos"));
+        let frame = render_once(&app, 140, 20).expect("render");
+        assert!(frame.contains("fetching 1/3 repos") && !frame.contains("First scan"));
+
+        // Partial failure (1 failed).
+        assert!(!finish(&mut app, 1, Some("unreachable")));
+        assert!(finish(&mut app, 2, None));
+        assert_eq!(
+            app.active_message(),
+            Some("Fetched 2 of 3 repos (g/r1: unreachable)")
+        );
+
+        // Partial failure (>1 failed).
+        assert_eq!(enqueue_fetch(&mut app, roots.clone()).len(), 4);
+        assert!(!finish(&mut app, 0, None));
+        assert!(!finish(&mut app, 1, Some("err1")));
+        assert!(!finish(&mut app, 2, Some("err2")));
+        assert!(finish(&mut app, 3, None));
+        assert_eq!(
+            app.active_message(),
+            Some("Fetched 2 of 4 repos, 2 failed (g/r1: err1)")
+        );
+
+        // All fetched & all failed batch summaries.
+        assert_eq!(enqueue_fetch(&mut app, roots[..2].to_vec()).len(), 2);
+        assert!(!finish(&mut app, 0, None));
+        assert!(finish(&mut app, 1, None));
+        assert_eq!(app.active_message(), Some("Fetched 2 repos"));
+
+        assert_eq!(enqueue_fetch(&mut app, roots[..2].to_vec()).len(), 2);
+        assert!(!finish(&mut app, 0, Some("err")));
+        assert!(finish(&mut app, 1, Some("err")));
+        assert_eq!(
+            app.active_message(),
+            Some("Fetch failed for all 2 repos (g/r0: err)")
+        );
+    }
+
+    #[test]
+    fn fetch_deduplicates_by_origin() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = app_with(3);
+        let main_root = app.repos[0].root.clone();
+        let linked_root = app.repos[1].root.clone();
+        let other_root = app.repos[2].root.clone();
+
+        // r1 is a linked worktree of r0; r2 is an unrelated repo.
+        app.repos[0].refs = Some(dummy_refs(None, None));
+        app.repos[1].refs = Some(dummy_refs(None, Some(main_root.clone())));
+        app.repos[2].refs = Some(dummy_refs(None, None));
+
+        // Fetching a worktree is 1 origin fetch that refreshes its main too.
+        let queued = enqueue_fetch(&mut app, vec![linked_root.clone()]);
+        assert_eq!(
+            queued,
+            vec![(
+                main_root.clone(),
+                vec![linked_root.clone(), main_root.clone()]
+            )]
+        );
+        assert_eq!(app.fetch.total, 1);
+
+        // Overlapping requests for either member skip the busy origin while
+        // admitting unrelated repos.
+        assert_eq!(enqueue_fetch(&mut app, vec![main_root.clone()]).len(), 0);
+        assert_eq!(enqueue_fetch(&mut app, vec![linked_root.clone()]).len(), 0);
+        let extra = enqueue_fetch(
+            &mut app,
+            vec![main_root.clone(), linked_root, other_root.clone()],
+        );
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].0, other_root);
+        assert_eq!(app.fetch.total, 2);
+
+        assert!(!handle_fetched(&mut app, main_root, Vec::new(), None, &tx));
+        assert!(handle_fetched(&mut app, other_root, Vec::new(), None, &tx));
+        assert!(!app.fetching());
+        assert_eq!(app.active_message(), Some("Fetched 2 repos"));
+    }
+
+    #[test]
+    fn fetch_merge_keeps_current_work_and_skips_removed_repos() {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let mut app = app_with(2);
+        let r0 = app.repos[0].root.clone();
+        let r1 = app.repos[1].root.clone();
+
+        app.repos[0].refs = Some(dummy_refs(Some(150), None));
+        app.repos[0].work = Some(crate::model::WorkInfo {
+            staged: 0,
+            unstaged: 2,
+            untracked: 0,
+            conflicts: 0,
+            newest_mtime: Some(150),
+            files: Vec::new(),
+            truncated: false,
+        });
+        app.repos[0].work_probed_at = 150;
+
+        enqueue_fetch(&mut app, vec![r0.clone()]);
+        let fresh = vec![(r0.clone(), dummy_refs(Some(250), None))];
+        assert!(handle_fetched(&mut app, r0.clone(), fresh, None, &tx));
+        assert_eq!(app.repos[0].fetched_at(), Some(250));
+        assert_eq!(app.repos[0].work.as_ref().unwrap().unstaged, 2);
+
+        // Removed mid-fetch repo is not resurrected, and stray events are ignored.
+        enqueue_fetch(&mut app, vec![r0.clone()]);
+        let stray = vec![(r1.clone(), dummy_refs(None, None))];
+        assert!(!handle_fetched(&mut app, r1.clone(), stray, None, &tx));
+        assert_eq!(app.fetch.done, 0);
+
+        app.retain_roots(std::slice::from_ref(&r1));
+        let late = vec![(r0.clone(), dummy_refs(None, None))];
+        assert!(handle_fetched(&mut app, r0, late, None, &tx));
+        assert_eq!(app.repos.len(), 1);
+        assert!(!app.fetching());
+    }
+
+    #[tokio::test]
+    async fn panicked_fetch_worker_drains_origin_in_flight() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut app = app_with(1);
+        let root = app.repos[0].root.clone();
+
+        assert_eq!(enqueue_fetch(&mut app, vec![root.clone()]).len(), 1);
+        let guard_tx = tx.clone();
+        let guard_origin = root.clone();
+        let handle = tokio::spawn(async move {
+            let _guard = FetchGuard::new(guard_origin, guard_tx);
+            panic!("simulated worker crash");
+        });
+        assert!(handle.await.is_err());
+
+        match rx.try_recv().expect("guard must emit terminal event") {
+            Input::Fetched {
+                origin,
+                refs,
+                error,
+            } => {
+                assert_eq!(origin, root);
+                assert!(refs.is_empty());
+                assert!(error.is_some());
+                assert!(handle_fetched(&mut app, origin, refs, error, &tx));
+            }
+            _ => panic!("expected Input::Fetched"),
+        }
+        assert!(!app.fetching());
+        assert_eq!(app.activity_note(), None);
+        assert_eq!(app.active_message(), Some("g/r0: fetch task aborted"));
     }
 }

@@ -723,15 +723,27 @@ fn worktree_origin(git_dir: &Path) -> Option<PathBuf> {
     if !is_linked_worktree(git_dir) {
         return None;
     }
+    Some(shared_origin(git_dir))
+}
+
+/// The checkout that owns a git dir, or the shared git dir itself when it
+/// isn't named `.git` (a bare repo, or a `.bare` layout).
+fn shared_origin(git_dir: &Path) -> PathBuf {
     let common = common_git_dir(git_dir);
     // `commondir` is usually `../..`, so the joined path needs resolving
     // before its last segment means anything.
     let common = common.canonicalize().unwrap_or(common);
-    if common.file_name().is_some_and(|n| n == ".git") {
-        common.parent().map(Path::to_path_buf)
-    } else {
-        Some(common)
+    match common.parent() {
+        Some(parent) if common.file_name().is_some_and(|n| n == ".git") => parent.to_path_buf(),
+        _ => common,
     }
+}
+
+/// What to group fetches by: the same path for a repo and all its worktrees.
+pub fn fetch_origin(root: &Path) -> PathBuf {
+    resolve_git_dir(root)
+        .map(|git_dir| shared_origin(&git_dir))
+        .unwrap_or_else(|_| root.to_path_buf())
 }
 
 /// A repository and every linked worktree it has right now.
@@ -977,11 +989,17 @@ fn tag_eq_version(tag: &str, version: &str) -> bool {
 /// pushed is exactly what `needs release` is built to find. Pruning branches
 /// is safe because a remote-tracking branch is a copy of the remote's; a tag
 /// is not.
+///
+/// Pointed at the shared git dir, so fetching from a linked worktree writes
+/// the `FETCH_HEAD` that [`last_fetch_at`] reads rather than one of its own.
 pub async fn fetch(root: &Path, timeout: Duration) -> Result<()> {
+    let git_dir = common_git_dir(&resolve_git_dir(root)?);
     let mut cmd = Command::new("git");
     cmd.arg("--no-optional-locks")
         .arg("-C")
         .arg(root)
+        .arg("--git-dir")
+        .arg(git_dir)
         .args([
             "-c",
             "credential.interactive=false",

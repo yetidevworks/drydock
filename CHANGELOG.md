@@ -1,3 +1,16 @@
+# 1.4.5
+
+## 12/31/2026
+
+1. [](#improved)
+    * **Fetches show their progress and say how they went** ([#23](https://github.com/yetidevworks/drydock/pull/23)). `f`, `F`, `ctrl-f` and the timed fetch used to show a message for a few seconds and then nothing, and a fetch that failed was only written to the debug log. The title and status bars now show the repo being fetched, or a count like `fetching 10/13 repos`, and a message at the end says how many were fetched, naming the first repo that failed and why. Asking for a repo that's already being fetched says so instead of fetching it twice. Thanks to @ansel1 for the change.
+2. [](#bugfix)
+    * **Fetching a repo with worktrees no longer leaves BEHIND out of date.** A repo and its worktrees share their refs, but each was fetched separately at the same time, so they fought over git's locks and some of the fetches failed. They're now fetched once between them, in the dashboard and with `--fetch`, and every one of their rows is updated.
+    * Fetching from a linked worktree now updates FETCHED. Git recorded the fetch in the worktree's own folder, where drydock doesn't look, so a repo only fetched that way kept showing as never fetched.
+    * A fetch that finishes during a sweep no longer adds to the sweep's `scanning` count, and a repo removed while it was being fetched no longer comes back as a row.
+    * An empty table during a rescan now says that nothing matches the filters, rather than that it's the first scan.
+    * Two cache saves at the same moment no longer write to the same temporary file.
+
 # 1.4.4
 
 ## 12/30/2026
